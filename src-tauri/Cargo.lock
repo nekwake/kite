@@ -2181,6 +2181,7 @@ dependencies = [
 name = "kite"
 version = "0.4.2"
 dependencies = [
+ "base64 0.23.1",
  "dunce",
  "grep-matcher",
  "grep-regex",

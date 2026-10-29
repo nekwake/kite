@@ -13,6 +13,7 @@ import { startDrag } from "../lib/drag";
 import { modelPath } from "../lib/platform";
 import { KiteMark } from "./KiteLogo";
 import { TerminalSlot } from "./TerminalPanel";
+import { ImageView } from "./ImageView";
 
 /** Jump target; `nonce` makes repeated jumps to the same spot fire again */
 export type Reveal = { path: string; line: number; start: number; end: number; nonce: number };
@@ -35,6 +36,7 @@ type Props = {
   reveal: Reveal | null;
   renderHistory: () => ReactNode;
   renderChat: (id: string) => ReactNode;
+  onOpenAsText: (path: string) => void;
   root: string;
   onTabMenu: (e: React.MouseEvent, tab: Tab) => void;
   onPin: (id: string) => void;
@@ -170,6 +172,7 @@ export function EditorArea(props: Props) {
             onContextMenu={(e) => onTabMenu(e, t)}
             title={t.kind === "history" || t.kind === "chat" ? undefined : t.kind === "terminal" ? t.cwd : t.kind === "file" && t.untitled ? undefined : t.path}
           >
+            {t.kind === "image" && <FileIcon name={basename(t.path)} />}
             {t.kind === "file" && (t.untitled ? <Icon name="file" size={15} className="tab-icon" /> : <FileIcon name={basename(t.path)} />)}
             {t.kind === "diff" && <span className="tab-icon">±</span>}
             {t.kind === "history" && <Icon name="history" size={15} className="tab-icon" />}
@@ -251,6 +254,7 @@ export function EditorArea(props: Props) {
           />
         )}
         {active.kind === "history" && renderHistory()}
+        {active.kind === "image" && <ImageView key={active.path} path={active.path} onOpenAsText={() => props.onOpenAsText(active.path)} />}
         {active.kind === "chat" && <div className="chat-host" key={active.id}>{props.renderChat(active.id)}</div>}
         {/* Terminal tabs stay attached while hidden so their sessions keep running */}
         {tabs.map(

@@ -103,3 +103,17 @@ pub async fn trash_path(path: String) -> Result<(), String> {
 pub async fn reveal_in_finder(path: String) -> Result<(), String> {
     crate::platform::reveal(&path).map_err(|e| e.to_string())
 }
+
+const MAX_IMAGE_SIZE: u64 = 25 * 1024 * 1024;
+
+/// A binary file (an image) as base64, for showing it in the UI
+#[tauri::command]
+pub async fn read_file_base64(path: String) -> Result<String, String> {
+    use base64::Engine;
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_IMAGE_SIZE {
+        return Err("Dosya çok büyük (25 MB üstü)".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}

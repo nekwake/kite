@@ -44,7 +44,10 @@ export type TerminalTab = {
 /** OpenRouter chat; its messages live in chatStore */
 export type ChatTab = { kind: "chat"; id: string; title: string; group?: TabGroup };
 
-export type Tab = FileTab | DiffTab | HistoryTab | TerminalTab | ChatTab;
+/** An image shown as a picture rather than as text */
+export type ImageTab = { kind: "image"; id: string; path: string; group?: TabGroup };
+
+export type Tab = FileTab | DiffTab | HistoryTab | TerminalTab | ChatTab | ImageTab;
 
 export const HISTORY_TAB_ID = "git:history";
 
@@ -58,7 +61,7 @@ export const groupOf = (t: Tab): TabGroup => t.group ?? "main";
 export function tabTitle(t: Tab): string {
   if (t.kind === "history") return "Git Geçmişi";
   if (t.kind === "terminal" || t.kind === "chat") return t.title;
-  if (t.kind === "file") return basename(t.path);
+  if (t.kind === "file" || t.kind === "image") return basename(t.path);
   const where = t.source.rev ? t.source.rev.slice(0, 7) : t.source.staged ? "Hazırlanan" : "Çalışma";
   return `${basename(t.path)} (${where})`;
 }

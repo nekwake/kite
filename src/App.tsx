@@ -25,6 +25,7 @@ import { Icon } from "./lib/icons";
 import { Settings } from "./components/Settings";
 import { Welcome } from "./components/Welcome";
 import { ChatView } from "./components/ChatView";
+import { isImagePath } from "./components/ImageView";
 import { dropChat } from "./lib/chatStore";
 import { PanelView, TerminalPanel, TermTab } from "./components/TerminalPanel";
 import { Problem, useProblems } from "./lib/problems";
@@ -274,7 +275,12 @@ export default function App() {
   };
 
   /** Opens a file tab; a preview (single click) reuses the current preview tab */
-  const openFile = async (path: string, preview = false): Promise<boolean> => {
+  const openFile = async (path: string, preview = false, asText = false): Promise<boolean> => {
+    // Images get a picture tab; an SVG can still be opened as text from there
+    if (isImagePath(path) && !asText) {
+      addOrFocusTab({ kind: "image", id: `image:${path}`, path });
+      return true;
+    }
     if (tabs.some((t) => t.id === path)) {
       if (!preview) pinTab(path);
       setActiveId(path);
@@ -761,6 +767,7 @@ export default function App() {
     onTerminalExit: (id: string) => closeTab(id),
     reveal,
     renderHistory: () => (root ? <GitHistory root={root} onOpenDiff={openDiff} /> : null),
+    onOpenAsText: (path: string) => openFile(path, false, true),
     renderChat: (id: string) =>
       root ? (
         <ChatView

@@ -47,6 +47,7 @@ pub fn run() {
             fs::read_dir,
             fs::read_file,
             fs::write_file,
+            fs::read_file_base64,
             fs::create_file,
             fs::create_dir,
             fs::rename_path,

@@ -13,6 +13,7 @@ export const api = {
   initialDir: () => invoke<string | null>("initial_dir"),
   readDir: (path: string) => invoke<Entry[]>("read_dir", { path }),
   readFile: (path: string) => invoke<string>("read_file", { path }),
+  readFileBase64: (path: string) => invoke<string>("read_file_base64", { path }),
   writeFile: (path: string, contents: string) =>
     invoke<void>("write_file", { path, contents }),
   createFile: (path: string) => invoke<void>("create_file", { path }),

@@ -1,5 +1,9 @@
 // English UI strings, keyed by the Turkish source text. Missing keys fall back to Turkish.
 export const EN: Record<string, string> = {
+  "Sığdır / gerçek boyut": "Fit / actual size",
+  "Sığdır": "Fit",
+  "Saydamlık deseni": "Transparency grid",
+  "Kodu aç": "Open as code",
   "Hafif kod editörü ve terminal": "A lightweight code editor and terminal",
   "Güncellemeleri denetle": "Check for updates",
   "Denetleniyor…": "Checking…",
