@@ -1,4 +1,6 @@
 mod accounts;
+#[cfg(target_os = "macos")]
+mod banner;
 mod claude;
 mod fs;
 mod git;
@@ -39,6 +41,7 @@ pub fn run() {
             {
                 app.set_menu(menu::build(app.handle(), "tr")?)?;
                 menu::forward_events(app.handle());
+                banner::show_in_front();
             }
             Ok(())
         })
@@ -54,6 +57,7 @@ pub fn run() {
             fs::trash_path,
             fs::reveal_in_finder,
             watch::watch_root,
+            pty::shells,
             pty::pty_spawn,
             pty::pty_write,
             pty::pty_resize,
@@ -70,6 +74,7 @@ pub fn run() {
             git::git_switch,
             git::git_init,
             git::git_sync,
+            git::git_merge_abort,
             git::git_log,
             git::git_commit_files,
             git::git_commit_info,

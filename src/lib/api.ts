@@ -23,10 +23,11 @@ export const api = {
   revealInFinder: (path: string) => invoke<void>("reveal_in_finder", { path }),
   watchRoot: (root: string) => invoke<void>("watch_root", { root }),
 
-  ptySpawn: (cwd: string, cols: number, rows: number, onEvent: (e: PtyEvent) => void) => {
+  shells: () => invoke<string[]>("shells"),
+  ptySpawn: (cwd: string, cols: number, rows: number, shell: string, onEvent: (e: PtyEvent) => void) => {
     const channel = new Channel<PtyEvent>();
     channel.onmessage = onEvent;
-    return invoke<number>("pty_spawn", { cwd, cols, rows, onEvent: channel });
+    return invoke<number>("pty_spawn", { cwd, cols, rows, shell: shell || null, onEvent: channel });
   },
   ptyWrite: (id: number, data: string) => invoke<void>("pty_write", { id, data }),
   ptyResize: (id: number, cols: number, rows: number) =>
@@ -52,6 +53,10 @@ export type GitStatus = {
   behind: number;
   changes: FileChange[];
   remotes: string[];
+  /** Changes whenever HEAD, a branch, a remote branch or a tag moves */
+  refsKey: string;
+  /** Suggested message of a merge that is waiting to be committed */
+  merging: string | null;
 };
 export type FileVersions = { original: string; modified: string };
 export type Branches = { current: string | null; local: string[] };
@@ -107,7 +112,8 @@ export const git = {
   switchBranch: (root: string, branch: string, create: boolean) =>
     invoke<void>("git_switch", { root, branch, create }),
   init: (root: string) => invoke<void>("git_init", { root }),
-  sync: (root: string, op: "pull" | "push" | "fetch" | "publish") => invoke<string>("git_sync", { root, op }),
+  mergeAbort: (root: string) => invoke<void>("git_merge_abort", { root }),
+  sync: (root: string, op: "pull" | "pull-merge" | "push" | "fetch" | "fetch-upstream" | "autofetch" | "publish") => invoke<string>("git_sync", { root, op }),
   log: (root: string, limit = 300) => invoke<Commit[]>("git_log", { root, limit }),
   commitFiles: (root: string, hash: string) => invoke<FileChange[]>("git_commit_files", { root, hash }),
   commitInfo: (root: string, hash: string) => invoke<CommitInfo>("git_commit_info", { root, hash }),

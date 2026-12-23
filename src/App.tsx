@@ -4,19 +4,20 @@ import * as monaco from "monaco-editor";
 import { ask, open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { inTauri, listenHere } from "./lib/events";
-import { pruneTerminals } from "./lib/terminals";
+import { claudeCommand, focusTerminal, pruneTerminals } from "./lib/terminals";
 import { findModel, hasMod, isMac, isWindows, revealLabel, toSlash } from "./lib/platform";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { accounts, api, basename, ClaudeAccount, ClaudeSession, dirname, FileChange, git, GithubAccount, relativeTo } from "./lib/api";
 import { languageFor } from "./lib/monaco";
-import { diffTabId, DiffSource, FileTab, groupOf, HISTORY_TAB_ID, isDirty, Tab, TabGroup, tabTitle } from "./lib/tabs";
+import { diffTabId, DiffSource, FileTab, groupOf, insertTab, HISTORY_TAB_ID, isDirty, Tab, TabGroup, tabTitle } from "./lib/tabs";
 import { useGitStatus } from "./lib/useGitStatus";
+import { useAutoFetch } from "./lib/useAutoFetch";
 import { FileTree } from "./components/FileTree";
 import { EditorArea, Reveal } from "./components/EditorArea";
 import { Command, QuickOpen } from "./components/QuickOpen";
 import { ContextMenu, MenuItem, MenuState } from "./components/ContextMenu";
-import { dropAt, DROP_ATTR, DROP_EVENT } from "./lib/drag";
+import { dropAt, DROP_ATTR, DROP_EVENT, startTabDrag, TabTargets, TabZone } from "./lib/drag";
 import { getSettings, updateSettings, useSettings, zoom } from "./lib/settings";
 import { SearchView } from "./components/SearchView";
 import { GitView } from "./components/GitView";
@@ -33,9 +34,14 @@ import { useAppVersion, useUpdate } from "./lib/updater";
 import { formatText, parserFor } from "./lib/format";
 import { pushNotice } from "./lib/notifications";
 import { level, pct, resetTime, useClaudeUsage } from "./lib/usage";
+import { AccountMenu } from "./components/AccountMenu";
 import { ActivityBar, Resizer, StatusBar, TitleBar, View } from "./components/Chrome";
 import { ClaudeSessions } from "./components/ClaudeSessions";
 
+const RIGHT_W_KEY = "kite.rightWidth";
+/** The right column never squeezes the left side below this */
+const MIN_LEFT = 320;
+const MIN_RIGHT = 280;
 const LAST_ROOT_KEY = "kite.lastRoot";
 const RECENT_PROJECTS_KEY = "kite.recentProjects";
 
@@ -65,7 +71,11 @@ export default function App() {
   const [activeMain, setActiveMain] = useState<string | null>(null);
   const [activeRight, setActiveRight] = useState<string | null>(null);
   const [focusedGroup, setFocusedGroup] = useState<TabGroup>("main");
-  const [rightW, setRightW] = useState(560);
+  const [rightW, setRightW] = useState(() => Number(localStorage.getItem(RIGHT_W_KEY)) || 560);
+  const mainRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    localStorage.setItem(RIGHT_W_KEY, String(rightW));
+  }, [rightW]);
   const activeId = focusedGroup === "right" && activeRight ? activeRight : activeMain;
   const [cursor, setCursor] = useState<[number, number]>([1, 1]);
   const [error, setError] = useState<string | null>(null);
@@ -92,6 +102,7 @@ export default function App() {
 
   const { status: gitStatus, refresh: refreshGit } = useGitStatus(root);
   const settings = useSettings();
+  const fetchState = useAutoFetch(root, !!gitStatus?.remotes.length, refreshGit);
   const updater = useUpdate();
   const version = useAppVersion();
   const usage = useClaudeUsage();
@@ -214,6 +225,8 @@ export default function App() {
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const hasRight = tabs.some((t) => groupOf(t) === "right");
+  const [rightHidden, setRightHidden] = useState(false);
+  const showRight = hasRight && !rightHidden;
 
   /** Shows a tab in its group and focuses that group */
   const setActiveId = (id: string | null, group?: TabGroup) => {
@@ -221,7 +234,13 @@ export default function App() {
     const g = group ?? (tab ? groupOf(tab) : "main");
     if (g === "right") setActiveRight(id);
     else setActiveMain(id);
-    if (id) setFocusedGroup(g);
+    if (!id) return;
+    setFocusedGroup(g);
+    // Never open something where it can't be seen
+    if (g === "right") setRightHidden(false);
+    if (g === "main" || getSettings().panelFullWidth) setPanelMax(false);
+    // Picking the session that is already showing should put the cursor in it too
+    if (tab?.kind === "terminal") requestAnimationFrame(() => focusTerminal(id));
   };
 
   /** After tabs were removed, point each group at a tab it still has */
@@ -240,12 +259,12 @@ export default function App() {
   }, [tabs]);
 
   const moveTab = (id: string, group: TabGroup, beforeId?: string) => {
-    if (beforeId === id) return;
+    // A drag or an open menu can outlive the render it started in
+    const tabs = tabsRef.current;
     const tab = tabs.find((t) => t.id === id);
     if (!tab) return;
-    const rest = tabs.filter((t) => t.id !== id);
-    const i = beforeId ? rest.findIndex((t) => t.id === beforeId) : -1;
-    rest.splice(i < 0 ? rest.length : i, 0, { ...tab, group });
+    if (beforeId === id) return setActiveId(id);
+    const rest = insertTab(tabs.filter((t) => t.id !== id), { ...tab, group }, beforeId);
     setTabs(rest);
     const from = groupOf(tab);
     if (from !== group) {
@@ -254,6 +273,62 @@ export default function App() {
       if (cur === id) (from === "right" ? setActiveRight : setActiveMain)(left[left.length - 1]?.id ?? null);
     }
     setActiveId(id, group);
+  };
+
+  /**
+   * Where a dragged tab, or a file from the tree (`from` is null), would land. The right side has two answers: near the top it only
+   * takes the editor's height and leaves the bottom panel alone, lower down it is a full column.
+   */
+  const tabZoneAt = (from: TabGroup | null, place: (group: TabGroup) => void, x: number, y: number): TabZone | null => {
+    const main = mainRef.current?.getBoundingClientRect();
+    if (!main || x < main.left || x > main.right || y < main.top || y > main.bottom) return null;
+    const box = (sel: string) => {
+      const el = document.querySelector<HTMLElement>(sel);
+      return el?.offsetParent ? el.getBoundingClientRect() : null;
+    };
+    const panel = box(".main-panel");
+    const panelTop = panel ? panel.top - 6 : main.bottom;
+    const column = box(".right-group");
+    const width = column?.width ?? clamp(rightW, MIN_RIGHT, Math.max(MIN_RIGHT, main.width - MIN_LEFT));
+    const fromRight = from === "right";
+    // Files mostly open in the center, so a new column takes a narrower edge for them
+    const edge = Math.min(width, main.width * (from ? 0.4 : 0.2));
+    const outline = (left: number, w: number, bottom: number) => ({ left, top: main.top, width: w, height: bottom - main.top });
+
+    if (x >= (column?.left ?? main.right - edge)) {
+      const top = !!panel && !panelMax && y < main.top + main.height * 0.35;
+      if (fromRight && (!panel || panelMax || top === settings.panelFullWidth)) return null;
+      return {
+        key: top ? "right-top" : "right",
+        rect: outline(main.right - width, width, top ? panelTop : main.bottom),
+        drop: () => {
+          if (panel && !panelMax) updateSettings({ panelFullWidth: top });
+          if (!fromRight) place("right");
+        },
+      };
+    }
+    if (from === "main" || y > panelTop) return null;
+    // The column goes away with its last tab
+    const alone = fromRight && tabsRef.current.filter((o) => groupOf(o) === "right").length === 1;
+    return {
+      key: "main",
+      rect: outline(main.left, (alone || !column ? main.right : column.left - 6) - main.left, panelTop),
+      drop: () => place("main"),
+    };
+  };
+  const dragTab = (e: React.PointerEvent, tab: Tab) =>
+    startTabDrag(e, tabTitle(tab), {
+      zoneAt: (x, y) => tabZoneAt(groupOf(tab), (group) => moveTab(tab.id, group), x, y),
+      onStrip: (group, before) => moveTab(tab.id, group as TabGroup, before),
+    });
+
+  /** Where a file dragged out of the tree can open */
+  const fileTargets = (path: string): TabTargets => {
+    const open = (group: TabGroup, before?: string) => openFile(path, false, false, { group, before });
+    return {
+      zoneAt: (x, y) => tabZoneAt(null, open, x, y),
+      onStrip: (group, before) => open(group as TabGroup, before),
+    };
   };
 
   const untitledSeq = useRef(1);
@@ -270,12 +345,28 @@ export default function App() {
   }, [activeFile?.path]);
 
   const addOrFocusTab = (tab: Tab) => {
-    setTabs((ts) => (ts.some((t) => t.id === tab.id) ? ts.map((t) => (t.id === tab.id ? tab : t)) : [...ts, tab]));
-    setActiveId(tab.id);
+    // An open tab keeps the group it was moved to, even when its content is reloaded
+    const open = tabsRef.current.find((t) => t.id === tab.id);
+    const group = groupOf(open ?? tab);
+    setTabs((ts) => (ts.some((t) => t.id === tab.id) ? ts.map((t) => (t.id === tab.id ? { ...tab, group: t.group } : t)) : [...ts, tab]));
+    setActiveId(tab.id, group);
   };
 
-  /** Opens a file tab; a preview (single click) reuses the current preview tab */
-  const openFile = async (path: string, preview = false, asText = false): Promise<boolean> => {
+  /** Opens a file tab; a preview (single click) reuses the current preview tab. `at` is where it was dropped. */
+  const openFile = async (path: string, preview = false, asText = false, at?: { group: TabGroup; before?: string }): Promise<boolean> => {
+    if (at) {
+      const id = isImagePath(path) && !tabsRef.current.some((t) => t.id === path) ? `image:${path}` : path;
+      if (tabsRef.current.some((t) => t.id === id)) {
+        moveTab(id, at.group, at.before);
+        pinTab(id);
+        return true;
+      }
+      if (id !== path) {
+        setTabs((ts) => insertTab(ts, { kind: "image", id, path, group: at.group }, at.before));
+        setActiveId(id, at.group);
+        return true;
+      }
+    }
     // Images get a picture tab; an SVG can still be opened as text from there
     if (isImagePath(path) && !asText) {
       addOrFocusTab({ kind: "image", id: `image:${path}`, path });
@@ -290,13 +381,14 @@ export default function App() {
       const content = await api.readFile(path);
       setTabs((ts) => {
         if (ts.some((t) => t.id === path)) return ts;
-        const tab: FileTab = { kind: "file", id: path, path, content, saved: content, preview };
+        const tab: FileTab = { kind: "file", id: path, path, content, saved: content, preview, group: at?.group };
+        if (at) return insertTab(ts, tab, at.before);
         const old = preview ? ts.find((t) => t.kind === "file" && t.preview && !isDirty(t) && groupOf(t) === "main") : undefined;
         if (!old) return [...ts, tab];
         if (old.kind === "file") findModel(old.path)?.dispose();
         return ts.map((t) => (t === old ? tab : t));
       });
-      setActiveId(path, "main");
+      setActiveId(path, at?.group ?? "main");
       setError(null);
       return true;
     } catch (e) {
@@ -330,7 +422,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId]);
 
-  // Claude sessions run in big terminal tabs in the editor area
+  // By default Claude sessions open in the right column, beside the code they change
   const openClaude = (session?: ClaudeSession) => {
     if (!root) return;
     const existing = session && tabs.find((t) => t.kind === "terminal" && t.sessionId === session.id);
@@ -343,8 +435,9 @@ export default function App() {
       id: `term:${nextCenterTerm.current++}`,
       title: session ? (session.title.length > 32 ? `${session.title.slice(0, 32)}…` : session.title) : "Yeni Claude oturumu",
       cwd: session?.cwd ?? root,
-      command: session ? `claude --resume ${session.id}` : "claude",
+      command: claudeCommand(session?.id),
       sessionId: session?.id,
+      group: getSettings().claudePlace,
     });
   };
 
@@ -386,33 +479,44 @@ export default function App() {
     const moved = (p: string) => (p === from ? to : p.startsWith(from + "/") ? to + p.slice(from.length) : null);
     setTabs((ts) =>
       ts.map((t) => {
-        if (t.kind !== "file") return t;
+        if (t.kind !== "file" && t.kind !== "image") return t;
         const np = moved(t.path);
         if (!np) return t;
+        if (t.kind === "image") return { ...t, id: `image:${np}`, path: np };
         findModel(t.path)?.dispose();
         return { ...t, id: np, path: np };
       }),
     );
-    const nm = activeMain && moved(activeMain);
+    const movedId = (id: string | null) => {
+      if (!id?.startsWith("image:")) return id && moved(id);
+      const np = moved(id.slice("image:".length));
+      return np && `image:${np}`;
+    };
+    const nm = movedId(activeMain);
     if (nm) setActiveMain(nm);
-    const nr = activeRight && moved(activeRight);
+    const nr = movedId(activeRight);
     if (nr) setActiveRight(nr);
+    setRecent((r) => r.map((p) => moved(p) ?? p));
   };
 
   const onDeleted = (path: string) => {
+    const tabs = tabsRef.current;
     const gone = (p: string) => p === path || p.startsWith(path + "/");
     tabs.filter((t) => t.kind === "file" && gone(t.path)).forEach((t) => {
       if (t.kind === "file") findModel(t.path)?.dispose();
     });
-    const rest = tabs.filter((t) => !(t.kind === "file" && gone(t.path)));
+    const rest = tabs.filter((t) => !((t.kind === "file" || t.kind === "image") && gone(t.path)));
     setTabs(rest);
     fixActive(rest);
   };
 
-  // "Claude oturumuna ekle": the active Claude tab, else the newest one, else a new session
+  // "Claude oturumuna ekle": the focused Claude tab, the one showing, the newest, or a new session
   const sendToClaude = (paths: string[]) => {
     const claudeTabs = tabs.filter((t) => t.kind === "terminal" && t.command?.startsWith("claude"));
-    const tab = claudeTabs.find((t) => t.id === activeId) ?? claudeTabs[claudeTabs.length - 1];
+    const tab =
+      claudeTabs.find((t) => t.id === activeId) ??
+      claudeTabs.find((t) => t.id === activeRight || t.id === activeMain) ??
+      claudeTabs[claudeTabs.length - 1];
     if (!tab) {
       openClaude();
       setError("Yeni Claude oturumu açıldı; hazır olunca dosyayı tekrar ekleyebilirsin.");
@@ -431,6 +535,7 @@ export default function App() {
   };
 
   const closeTabs = (ids: string[]) => {
+    const tabs = tabsRef.current;
     const closing = tabs.filter((t) => ids.includes(t.id));
     // Unsaved files stay open; everything else closes
     const toClose = closing.filter((t) => !isDirty(t)).map((t) => t.id);
@@ -444,14 +549,16 @@ export default function App() {
   };
 
   const tabMenu = (e: React.MouseEvent, tab: Tab): void => {
-    const idx = tabs.findIndex((t) => t.id === tab.id);
+    // "Others" and "to the right" mean this strip, not the Claude sessions in the other column
+    const strip = tabs.filter((t) => groupOf(t) === groupOf(tab));
+    const idx = strip.findIndex((t) => t.id === tab.id);
     const path = tab.kind === "file" || tab.kind === "diff" ? tab.path : tab.kind === "terminal" ? tab.cwd : null;
     openMenu(e, [
       { label: "Kapat", shortcut: "⌘W", onClick: () => closeTab(tab.id) },
-      { label: "Diğerlerini kapat", onClick: () => closeTabs(tabs.filter((t) => t.id !== tab.id).map((t) => t.id)) },
-      { label: "Sağdakileri kapat", onClick: () => closeTabs(tabs.slice(idx + 1).map((t) => t.id)) },
-      { label: "Kaydedilenleri kapat", onClick: () => closeTabs(tabs.filter((t) => !isDirty(t)).map((t) => t.id)) },
-      { label: "Tümünü kapat", onClick: () => closeTabs(tabs.map((t) => t.id)) },
+      { label: "Diğerlerini kapat", onClick: () => closeTabs(strip.filter((t) => t.id !== tab.id).map((t) => t.id)) },
+      { label: "Sağdakileri kapat", onClick: () => closeTabs(strip.slice(idx + 1).map((t) => t.id)) },
+      { label: "Kaydedilenleri kapat", onClick: () => closeTabs(strip.filter((t) => !isDirty(t)).map((t) => t.id)) },
+      { label: "Tümünü kapat", onClick: () => closeTabs(strip.map((t) => t.id)) },
       "separator",
       groupOf(tab) === "main"
         ? { label: "Sağ panele taşı", onClick: () => moveTab(tab.id, "right") }
@@ -481,7 +588,7 @@ export default function App() {
   };
 
   const closeTab = async (id: string) => {
-    const tab = tabs.find((t) => t.id === id);
+    const tab = tabsRef.current.find((t) => t.id === id);
     if (!tab) return;
     if (isDirty(tab)) {
       const ok = await ask(`${tabTitle(tab)} kaydedilmemiş değişiklikler içeriyor. Yine de kapatılsın mı?`, {
@@ -494,6 +601,8 @@ export default function App() {
     }
     if (tab.kind === "file") findModel(tab.path)?.dispose();
     if (tab.kind === "chat") dropChat(tab.id);
+    // Read again: other tabs may have changed while the question was open
+    const tabs = tabsRef.current;
     const g = groupOf(tab);
     const inGroup = tabs.filter((t) => groupOf(t) === g);
     const idx = inGroup.findIndex((t) => t.id === id);
@@ -507,6 +616,10 @@ export default function App() {
       if (!next && g === "right") setFocusedGroup("main");
     }
   };
+
+  // A terminal can outlive the render that opened it, so its exit always closes through the latest one
+  const closeTabRef = useRef(closeTab);
+  closeTabRef.current = closeTab;
 
   // Writes a tab to a path picked in the save panel and turns it into a regular file tab
   const saveAs = async (tab: FileTab) => {
@@ -529,12 +642,12 @@ export default function App() {
     refreshGit();
   };
 
-  /** Prettier on the active file, as one undoable edit; returns the new text */
-  const formatActive = async (): Promise<string | null> => {
-    if (!activeFile || !root) return null;
-    const model = findModel(activeFile.path);
+  /** Prettier on a file, as one undoable edit; returns the new text */
+  const formatFile = async (file: FileTab): Promise<string | null> => {
+    if (!root) return null;
+    const model = findModel(file.path);
     try {
-      const formatted = await formatText(activeFile.path, model?.getValue() ?? activeFile.content, root);
+      const formatted = await formatText(file.path, model?.getValue() ?? file.content, root);
       if (formatted === null) {
         setError(t("Bu dosya türü biçimlendirilemiyor"));
         return null;
@@ -549,28 +662,40 @@ export default function App() {
     }
   };
 
-  const save = useCallback(async () => {
-    if (!activeFile) return;
-    if (activeFile.untitled) return saveAs(activeFile);
-    const { path } = activeFile;
-    let { content } = activeFile;
-    if (getSettings().formatOnSave && parserFor(path)) content = (await formatActive()) ?? content;
+  const formatActive = async () => (activeFile ? formatFile(activeFile) : null);
+
+  const saveFile = async (file: FileTab) => {
+    const { path } = file;
+    let { content } = file;
+    if (getSettings().formatOnSave && parserFor(path)) content = (await formatFile(file)) ?? content;
     try {
       await api.writeFile(path, content);
-      setTabs((ts) => ts.map((t) => (t.id === path ? { ...t, saved: content } : t)));
+      setTabs((ts) =>
+        ts.map((t) => (t.id === path && t.kind === "file" ? { ...t, saved: content, content: t.content === file.content ? content : t.content } : t)),
+      );
       setError(null);
       refreshGit();
     } catch (e) {
       setError(`Kaydedilemedi: ${e}`);
     }
-  }, [activeFile, refreshGit]);
+  };
 
-  // Optional auto-save, one second after typing stops
+  // ⌘S while Claude has the focus saves the file beside it
+  const save = async () => {
+    const main = tabs.find((t) => t.id === activeMain);
+    const file = activeFile ?? (main?.kind === "file" ? main : null);
+    if (file) await (file.untitled ? saveAs(file) : saveFile(file));
+  };
+
+  // Optional auto-save, one second after typing stops, wherever the focus went meanwhile
   useEffect(() => {
-    if (!activeFile || activeFile.untitled || !isDirty(activeFile) || !getSettings().autoSave) return;
-    const t = setTimeout(save, 1000);
-    return () => clearTimeout(t);
-  }, [activeFile, save]);
+    if (!settings.autoSave) return;
+    const dirty = tabs.filter((t): t is FileTab => t.kind === "file" && !t.untitled && isDirty(t));
+    if (!dirty.length) return;
+    const timer = setTimeout(() => dirty.forEach(saveFile), 1000);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabs, settings.autoSave]);
 
   // External changes (git checkout, Claude edits) reload open tabs without unsaved edits
   useEffect(() => {
@@ -762,11 +887,12 @@ export default function App() {
     onPin: pinTab,
     gitKey: `${gitStatus?.branch}|${gitStatus?.ahead}|${gitStatus?.changes.map((c) => c.rel + c.status).join(",")}`,
     onCursor: (l: number, c: number) => setCursor([l, c]),
-    onMoveTab: moveTab,
+    onDragTab: dragTab,
     onNewFile: newFile,
-    onTerminalExit: (id: string) => closeTab(id),
+    onTerminalExit: (id: string) => closeTabRef.current(id),
+    onNewClaude: () => openClaude(),
     reveal,
-    renderHistory: () => (root ? <GitHistory root={root} onOpenDiff={openDiff} /> : null),
+    renderHistory: () => (root ? <GitHistory root={root} upstream={gitStatus?.upstream} refreshKey={gitStatus?.refsKey} onOpenDiff={openDiff} /> : null),
     onOpenAsText: (path: string) => openFile(path, false, true),
     renderChat: (id: string) =>
       root ? (
@@ -829,19 +955,69 @@ export default function App() {
     );
   }
 
+  const resizeRight = (d: number) => {
+    const max = Math.max(MIN_RIGHT, (mainRef.current?.clientWidth ?? 1200) - MIN_LEFT);
+    setRightW((w) => clamp(Math.min(w, max) - d, MIN_RIGHT, max));
+  };
+  const rightStyle = { width: rightW, minWidth: MIN_RIGHT, maxWidth: `max(${MIN_RIGHT}px, calc(100% - ${MIN_LEFT}px))` };
+  const rightColumn = showRight ? (
+    <>
+      <Resizer dir="x" onDrag={resizeRight} />
+      <div className="right-group" style={rightStyle}>
+        <EditorArea
+          group="right"
+          tabs={tabs.filter((t) => groupOf(t) === "right")}
+          activeId={activeRight}
+          focused={focusedGroup === "right"}
+          onFocus={() => setFocusedGroup("right")}
+          onSelect={(id) => setActiveId(id, "right")}
+          {...editorHandlers}
+        />
+      </div>
+    </>
+  ) : null;
+
   const branchLabel = gitStatus?.branch
     ? `⎇ ${gitStatus.branch}${gitStatus.behind ? ` ↓${gitStatus.behind}` : ""}${gitStatus.ahead ? ` ↑${gitStatus.ahead}` : ""}`
     : null;
 
   return (
     <div className="app">
-      <TitleBar label={basename(root)} onSearch={() => setQuickOpen("")} update={updateInfo} />
+      <TitleBar
+        label={basename(root)}
+        onSearch={() => setQuickOpen("")}
+        update={updateInfo}
+        toggles={[
+          { icon: "layoutSidebar", title: "Kenar çubuğunu aç/kapat (⌘B)", on: sidebarOpen, fn: () => setSidebarOpen((o) => !o) },
+          { icon: "layoutPanel", title: "Alt paneli aç/kapat (⌘J)", on: panelOpen, fn: togglePanel },
+          {
+            icon: "layoutRight",
+            title: hasRight ? "Sağ sütunu aç/kapat" : "Sağ sütunda Claude aç",
+            on: showRight,
+            fn: () => {
+              if (!hasRight) return openClaude();
+              if (!rightHidden) setFocusedGroup("main");
+              setRightHidden(!rightHidden);
+            },
+          },
+        ]}
+      />
       <div className="workbench">
         <ActivityBar
           view={view}
           sidebarOpen={sidebarOpen}
           gitBadge={gitStatus?.changes.length ?? 0}
-          onSettings={() => setSettingsOpen(true)}
+          account={
+            <AccountMenu
+              hidden={settingsOpen || quickOpen !== null}
+              github={github}
+              claude={claudeAcc}
+              onSettings={(section) => {
+                setSettingsSection(section);
+                setSettingsOpen(true);
+              }}
+            />
+          }
           onChat={openChat}
           onView={(v) => {
             if (v === view && sidebarOpen) setSidebarOpen(false);
@@ -859,6 +1035,7 @@ export default function App() {
                   onOpenFile={openFile}
                   decorations={decorations}
                   openMenu={openMenu}
+                  tabTargets={fileTargets}
                   onRenamed={onRenamed}
                   onDeleted={onDeleted}
                   onOpenTerminal={(dir) => newTerminal({ cwd: dir })}
@@ -874,6 +1051,7 @@ export default function App() {
                   root={root}
                   status={gitStatus}
                   refresh={refreshGit}
+                  fetchState={fetchState}
                   onOpenDiff={(c) => openDiff(c)}
                   onOpenFile={openFile}
                   onShowHistory={showHistory}
@@ -896,38 +1074,22 @@ export default function App() {
             <Resizer dir="x" onDrag={(d) => setSidebarW((w) => clamp(w + d, 160, 600))} />
           </>
         )}
-        {/* With Claude on the right, the bottom panel spans either the whole width
-            or only the left group; the panel itself never moves, so shells survive */}
-        <div className="main">
+        {/* The right column is full height and squeezes the bottom panel too, unless
+            the panel is set to span the whole width; the panel itself never moves,
+            so shells survive */}
+        <div className="main" ref={mainRef}>
           <div className="main-left">
             <div className="main-editor" style={{ display: panelMax && panelOpen ? "none" : undefined }}>
             <EditorArea
               group="main"
               tabs={tabs.filter((t) => groupOf(t) === "main")}
               activeId={activeMain}
-              focused={focusedGroup === "main" && hasRight}
-              canSplit={!hasRight}
+              focused={focusedGroup === "main" && showRight}
               onFocus={() => setFocusedGroup("main")}
               onSelect={(id) => setActiveId(id, "main")}
               {...editorHandlers}
             />
-              {hasRight && settings.panelFullWidth && (
-                <>
-                <Resizer dir="x" onDrag={(d) => setRightW((w) => clamp(w - d, 280, 1400))} />
-                <div className="right-group" style={{ width: rightW }}>
-                  <EditorArea
-                    group="right"
-                    tabs={tabs.filter((t) => groupOf(t) === "right")}
-                    activeId={activeRight}
-                    focused={focusedGroup === "right"}
-                    canSplit={false}
-                    onFocus={() => setFocusedGroup("right")}
-                    onSelect={(id) => setActiveId(id, "right")}
-                    {...editorHandlers}
-                  />
-                </div>
-              </>
-              )}
+              {settings.panelFullWidth && rightColumn}
             </div>
           {/* Kept mounted while hidden so shells keep running */}
           <div style={{ display: panelOpen && (terms.length || panelView === "problems") ? "contents" : "none" }}>
@@ -958,29 +1120,13 @@ export default function App() {
                 onClose={closeTerminal}
                 maximized={panelMax}
                 onToggleMaximize={() => setPanelMax((m) => !m)}
-                widthToggle={hasRight ? { full: settings.panelFullWidth, toggle: () => updateSettings({ panelFullWidth: !settings.panelFullWidth }) } : null}
+                widthToggle={showRight ? { full: settings.panelFullWidth, toggle: () => updateSettings({ panelFullWidth: !settings.panelFullWidth }) } : null}
                 onHide={() => setPanelOpen(false)}
               />
             </div>
           </div>
           </div>
-          {hasRight && !settings.panelFullWidth && (
-            <>
-                <Resizer dir="x" onDrag={(d) => setRightW((w) => clamp(w - d, 280, 1400))} />
-                <div className="right-group" style={{ width: rightW }}>
-                  <EditorArea
-                    group="right"
-                    tabs={tabs.filter((t) => groupOf(t) === "right")}
-                    activeId={activeRight}
-                    focused={focusedGroup === "right"}
-                    canSplit={false}
-                    onFocus={() => setFocusedGroup("right")}
-                    onSelect={(id) => setActiveId(id, "right")}
-                    {...editorHandlers}
-                  />
-                </div>
-              </>
-          )}
+          {!settings.panelFullWidth && rightColumn}
         </div>
       </div>
       {settingsOpen && (
@@ -1039,7 +1185,7 @@ export default function App() {
         })}
         toggles={[
           { label: <><Icon name="terminal" size={14} /> {t("Terminal")}</>, title: "Terminali aç/kapat (⌘J)", on: panelOpen && panelView === "terminal" && terms.length > 0, fn: togglePanel },
-          { label: <><Icon name="sparkle" size={14} /> Claude</>, title: "Yeni Claude oturumu (⌘L)", on: false, fn: () => openClaude() },
+          { label: <><Icon name="claude" size={13} className="icon-claude" /> Claude</>, title: "Yeni Claude oturumu (⌘L)", on: false, fn: () => openClaude() },
         ]}
       />
     </div>
@@ -1072,6 +1218,16 @@ function ProblemsList({ problems, root, onOpen }: { problems: Problem[]; root: s
   );
 }
 
+function UsageBar({ label, value }: { label: string; value: number }) {
+  return (
+    <span className={`usage-item usage-${level(value)}`}>
+      {label}
+      <span className="usage-bar"><i style={{ width: `${Math.min(100, value)}%` }} /></span>
+      %{value}
+    </span>
+  );
+}
+
 /**
  * "5s %42 · 7g %18" once Claude Code has reported usage. Before that, a muted
  * entry explains what's missing and opens the setting.
@@ -1088,11 +1244,11 @@ function usageBadge(usage: ReturnType<typeof useClaudeUsage>, openSetup: () => v
         onClick={openSetup}
         title={
           usage.enabled
-            ? t("Claude limitleri bir Claude Code oturumu çalışınca görünür")
+            ? t("Limitler, giriş yapılmış bir Claude oturumu ilk cevabını verince görünür")
             : t("Claude limitlerini göstermek için tıkla")
         }
       >
-        <Icon name="sparkle" size={12} /> {t("Limitler")}
+        <Icon name="claude" size={12} className="icon-claude" /> {t("Limitler")}
       </button>
     );
   }
@@ -1106,9 +1262,9 @@ function usageBadge(usage: ReturnType<typeof useClaudeUsage>, openSetup: () => v
     .join("\n");
   return (
     <span className="usage-badge" title={title}>
-      <Icon name="sparkle" size={12} />
-      {five !== null && <span className={`usage-${level(five)}`}>{t("5s")} %{five}</span>}
-      {week !== null && <span className={`usage-${level(week)}`}>{t("7g")} %{week}</span>}
+      <Icon name="claude" size={12} className="icon-claude" />
+      {five !== null && <UsageBar label={t("5s")} value={five} />}
+      {week !== null && <UsageBar label={t("7g")} value={week} />}
     </span>
   );
 }

@@ -58,6 +58,12 @@ export const isDirty = (t: Tab) => t.kind === "file" && (t.content !== t.saved |
 
 export const groupOf = (t: Tab): TabGroup => t.group ?? "main";
 
+/** Puts a tab before another one, or last */
+export function insertTab(tabs: Tab[], tab: Tab, beforeId?: string): Tab[] {
+  const i = beforeId ? tabs.findIndex((t) => t.id === beforeId) : -1;
+  return i < 0 ? [...tabs, tab] : [...tabs.slice(0, i), tab, ...tabs.slice(i)];
+}
+
 export function tabTitle(t: Tab): string {
   if (t.kind === "history") return "Git Geçmişi";
   if (t.kind === "terminal" || t.kind === "chat") return t.title;

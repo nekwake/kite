@@ -2,6 +2,35 @@
 
 Her sürüm için kısa notlar.
 
+## Yayınlanmadı
+
+- Claude oturumları sağda, pencerenin tüm yüksekliğini kullanan bir sütunda açılır; alttaki terminal de daralır
+- Sekme sağa sürüklenirken açılacağı yer tam boy gösterilir; sağa taşınan dosya ve fark sekmeleri artık kendiliğinden sola dönmez
+- Sağ sütunun genişliği hatırlanır, tek terminal varken terminal listesi yer kaplamaz
+- Uzak depo arka planda denetlenir (3 dakikada bir ve pencereye dönünce), başkalarının commit'leri geçmişe kendiliğinden gelir; ulaşılamazsa uyarı görünür
+- Geçmiş, herhangi bir branch değiştiğinde yenilenir; stash kayıtları listelenmez, yerel ve uzak branch etiketleri doğru renkte
+- İki tarafta da yeni commit varken çekme hata vermek yerine birleştirmeyi önerir
+- Claude'un kendi logosu; kenar çubuğu ve ayarlardaki ikonlar aynı boyda, eşit aralıklı ve daha belirgin
+- Sol altta profil fotoğrafı: dil, vurgu rengi ve rahatsız etme için hızlı menü; Ayarlar penceresi yenilendi
+- Git grafiği VS Code'daki gibi: yuvarlak köşeli çizgiler, temadan bağımsız sabit renkler, bulunduğun branch mavi, uzaktaki hali mor, ana branch turuncu
+- Paneller kart görünümünde; başlık çubuğunda kenar çubuğu, alt panel ve sağ sütun için düğmeler
+- Sekme sürüklerken gideceği yer çerçeveyle gösterilir: sağ üst terminali daraltmaz, sağın geri kalanı tam boy sütun açar, orta alan geri alır; Esc vazgeçer
+- Yarım kalan birleştirme arayüzden bitirilebilir ya da iptal edilebilir
+- "Sağdakileri kapat" ve "Diğerlerini kapat" artık öbür sütundaki Claude oturumlarını kapatmaz
+- Odak Claude'dayken de otomatik kayıt ve ⌘S çalışır
+- Hakkında sayfası yenilendi; düğme sonuçları içeriği kaydırmaz
+- Soldaki ağaçtan dosya sürüklenebilir: sekme çubuğuna ya da editöre bırakınca açılır, klasöre bırakınca oraya taşınır; üzerinde beklenen klasör açılır
+- "Bitişik karakterler" ayarı (=> ve !=) çalışır: JetBrains Mono artık Kite ile gelir
+- Okunmamış bildirim sayısı alt çubukta kesilmez
+- Dosya ikonları yeniden çizildi, hepsi aynı boyda
+- Yeni ayarlar: yazı tipi, satır numaraları, imleç, kabuk seçimi, satır aralığı, geriye kaydırma, seçince kopyala; Claude için yer, yazı boyutu, model ve başlangıç modu
+- Claude bildirimleri elle ayar yapmadan çalışır; Option tuşu terminalde @, # ve { gibi karakterleri yazar (eski davranış ayarlarda)
+- Gri yazılar ve ikonlar daha okunaklı; alt çubuk bir punto büyük
+- Özel vurgu rengi seçici ilk tıklamada kapanmaz
+- Claude limitleri alt çubukta doluluk çubuğuyla görünür, yeni oturum açılınca kaybolmaz
+- Bildirimler Kite öndeyken de ekranda görünür (Ayarlar › Bildirimler'de izin verildiyse)
+- Görseller (PNG, JPG, SVG…) editörde açılır
+
 ## 0.4.2
 
 - Sürüm numarası Ayarlar › Hakkında'da ve giriş ekranında

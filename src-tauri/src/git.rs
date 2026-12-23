@@ -5,12 +5,17 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    git_env(dir, args, &[])
+}
+
+fn git_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u8>, String> {
     let out = crate::platform::command("git")
         .current_dir(dir)
         .args(args)
         // Never block on a credential prompt; don't take index locks for reads
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(env.iter().copied())
         .output()
         .map_err(|e| format!("git çalıştırılamadı: {e}"))?;
     if out.status.success() {
@@ -65,6 +70,10 @@ pub struct GitStatus {
     behind: u32,
     changes: Vec<FileChange>,
     remotes: Vec<String>,
+    /// Changes whenever HEAD, a branch, a remote branch or a tag moves
+    refs_key: String,
+    /// Suggested message of a merge that is waiting to be committed
+    merging: Option<String>,
 }
 
 fn parse_branch_header(h: &str, s: &mut GitStatus) {
@@ -85,6 +94,10 @@ fn parse_branch_header(h: &str, s: &mut GitStatus) {
         }
         None => s.branch = Some(names.to_string()),
     }
+    // The remote branch was deleted: treat this one as not published
+    if counts == "gone" {
+        s.upstream = None;
+    }
     for part in counts.split(", ") {
         if let Some(n) = part.strip_prefix("ahead ") {
             s.ahead = n.parse().unwrap_or(0);
@@ -95,7 +108,7 @@ fn parse_branch_header(h: &str, s: &mut GitStatus) {
 }
 
 fn parse_status(out: &str, top: &Path) -> GitStatus {
-    let mut s = GitStatus { is_repo: true, branch: None, upstream: None, ahead: 0, behind: 0, changes: vec![], remotes: vec![] };
+    let mut s = GitStatus { is_repo: true, branch: None, upstream: None, ahead: 0, behind: 0, changes: vec![], remotes: vec![], refs_key: String::new(), merging: None };
     let mut fields = out.split('\0').filter(|f| !f.is_empty());
     while let Some(f) = fields.next() {
         if f.starts_with("## ") {
@@ -133,12 +146,52 @@ fn parse_status(out: &str, top: &Path) -> GitStatus {
 #[tauri::command]
 pub async fn git_status(root: String) -> Result<GitStatus, String> {
     let Ok(top) = toplevel(&root) else {
-        return Ok(GitStatus { is_repo: false, branch: None, upstream: None, ahead: 0, behind: 0, changes: vec![], remotes: vec![] });
+        return Ok(GitStatus { is_repo: false, branch: None, upstream: None, ahead: 0, behind: 0, changes: vec![], remotes: vec![], refs_key: String::new(), merging: None });
     };
     let out = git_str(&top, &["status", "--porcelain=v1", "-b", "-z", "-uall"])?;
     let mut status = parse_status(&out, &top);
     status.remotes = git_str(&top, &["remote"]).unwrap_or_default().lines().map(String::from).collect();
+    status.refs_key = refs_key(&top);
+    status.merging = merging(&top);
     Ok(status)
+}
+
+/// The prepared message while a merge is unfinished
+fn merging(top: &Path) -> Option<String> {
+    git(top, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok()?;
+    let file = git_str(top, &["rev-parse", "--git-path", "MERGE_MSG"]).unwrap_or_default();
+    let text = std::fs::read_to_string(top.join(file.trim())).unwrap_or_default();
+    Some(text.lines().next().unwrap_or("Merge").to_string())
+}
+
+/// Gives up an unfinished merge and goes back to the commit before it
+#[tauri::command]
+pub async fn git_merge_abort(root: String) -> Result<(), String> {
+    git(&toplevel(&root)?, &["merge", "--abort"]).map(|_| ())
+}
+
+/// One network command at a time per repository: two fetches at once fail on each other's locks
+fn sync_lock(top: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    locks.entry(top.to_path_buf()).or_default().clone()
+}
+
+fn has_head(top: &Path) -> bool {
+    git(top, &["rev-parse", "-q", "--verify", "HEAD"]).is_ok()
+}
+
+/// A fingerprint of everything the history draws from
+fn refs_key(top: &Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    git(top, &["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/remotes", "refs/tags"]).unwrap_or_default().hash(&mut h);
+    // HEAD's branch and commit; a detached HEAD has no branch
+    git(top, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default().hash(&mut h);
+    git(top, &["rev-parse", "-q", "--verify", "HEAD"]).unwrap_or_default().hash(&mut h);
+    format!("{:x}", h.finish())
 }
 
 #[derive(Serialize)]
@@ -254,10 +307,36 @@ pub async fn git_init(root: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn git_sync(root: String, op: String) -> Result<String, String> {
     let top = toplevel(&root)?;
+    let lock = sync_lock(&top);
+    let _busy = if op == "autofetch" {
+        match lock.try_lock() {
+            Ok(guard) => guard,
+            // The user is already talking to the remote
+            Err(_) => return Ok(String::new()),
+        }
+    } else {
+        lock.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    if op == "autofetch" {
+        // Runs unasked in the background, so it must never open a sign-in window
+        return git_env(&top, &["fetch", "--all", "--prune", "--quiet"], &[("GCM_INTERACTIVE", "never")]).map(|_| String::new());
+    }
+    if op == "pull-merge" {
+        return git_str(&top, &["pull", "--no-rebase", "--no-edit"]).map_err(|e| {
+            let conflicts = git_str(&top, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().count();
+            if conflicts > 0 {
+                format!("Birleştirme {conflicts} dosyada çakıştı. Dosyaları düzelt, + ile hazırla, sonra commit'le.")
+            } else {
+                e
+            }
+        });
+    }
     let args: &[&str] = match op.as_str() {
         "pull" => &["pull", "--ff-only"],
         "push" => &["push"],
         "fetch" => &["fetch", "--all", "--prune"],
+        // Only the branch's own remote, so another one being down doesn't block a pull
+        "fetch-upstream" => &["fetch", "--prune"],
         // First push of a new branch: create it on origin and track it
         "publish" => &["push", "-u", "origin", "HEAD"],
         _ => return Err(format!("bilinmeyen işlem: {op}")),
@@ -281,10 +360,13 @@ pub struct Commit {
 pub async fn git_log(root: String, limit: u32) -> Result<Vec<Commit>, String> {
     let top = toplevel(&root)?;
     let n = format!("-n{limit}");
-    // An empty repository has no log yet
-    let Ok(out) = git_str(&top, &["log", "--all", "--date-order", &n, "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1e"]) else {
-        return Ok(vec![]);
-    };
+    // Branches, remote branches and tags rather than --all, which also lists stashes
+    let mut args = vec!["log", "--branches", "--remotes", "--tags", "--date-order", "--decorate=full", &n, "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%D%x1f%s%x1e"];
+    // An empty repository has no HEAD yet; a detached one is only reachable through it
+    if has_head(&top) {
+        args.push("HEAD");
+    }
+    let out = git_str(&top, &args)?;
     Ok(out
         .split('\x1e')
         .filter_map(|rec| {
@@ -414,6 +496,86 @@ mod tests {
     }
 
     #[test]
+    fn deleted_upstream_counts_as_unpublished() {
+        let s = parse_status("## is...origin/is [gone]\0", Path::new("/r"));
+        assert_eq!(s.branch.as_deref(), Some("is"));
+        assert!(s.upstream.is_none());
+    }
+
+    /// Two people, one remote: a friend's push has to show up, and both sides' work has to merge
+    #[test]
+    fn sees_and_merges_a_friends_commits() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("kite-friend-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            git(&dir, &["init", "-q", "--bare", "-b", "main", "uzak.git"]).unwrap();
+            for who in ["ben", "arkadas"] {
+                git(&dir, &["clone", "-q", "uzak.git", who]).unwrap();
+                for (k, v) in [("user.name", who), ("user.email", "t@t")] {
+                    git(&dir.join(who), &["config", k, v]).unwrap();
+                }
+            }
+            let (me, friend) = (dir.join("ben"), dir.join("arkadas"));
+            let root = me.to_string_lossy().into_owned();
+            let commit = |d: &Path, file: &str, text: &str, msg: &str| {
+                std::fs::write(d.join(file), text).unwrap();
+                git(d, &["add", "-A"]).unwrap();
+                git(d, &["commit", "-q", "-m", msg]).unwrap();
+            };
+            assert!(git_log(root.clone(), 10).await.unwrap().is_empty()); // nothing committed yet
+
+            git(&me, &["switch", "-q", "-C", "main"]).unwrap();
+            commit(&me, "a.txt", "bir\n", "ilk");
+            git_sync(root.clone(), "publish".into()).await.unwrap();
+            let before = git_status(root.clone()).await.unwrap();
+
+            // A push to another branch moves neither ahead/behind nor the change list
+            git(&friend, &["pull", "-q", "origin", "main"]).unwrap();
+            git(&friend, &["switch", "-q", "-c", "ozellik/x"]).unwrap();
+            commit(&friend, "x.txt", "x\n", "arkadasin dali");
+            git(&friend, &["push", "-q", "-u", "origin", "HEAD"]).unwrap();
+            git_sync(root.clone(), "autofetch".into()).await.unwrap();
+            let after = git_status(root.clone()).await.unwrap();
+            assert_eq!((after.ahead, after.behind, after.changes.len()), (0, 0, 0));
+            assert_ne!(before.refs_key, after.refs_key);
+            assert_eq!(after.refs_key, git_status(root.clone()).await.unwrap().refs_key);
+            let log = git_log(root.clone(), 10).await.unwrap();
+            assert_eq!(log[0].subject, "arkadasin dali");
+            assert_eq!(log[0].refs, ["refs/remotes/origin/ozellik/x"]);
+
+            // Stashes stay out of the history
+            std::fs::write(me.join("a.txt"), "yarim\n").unwrap();
+            git(&me, &["stash", "-q"]).unwrap();
+            assert_eq!(git_log(root.clone(), 10).await.unwrap().len(), 2);
+
+            // Both sides moved on main: ff-only refuses, the merge brings both together
+            git(&friend, &["switch", "-q", "-C", "main", "origin/main"]).unwrap();
+            commit(&friend, "b.txt", "b\n", "arkadastan");
+            git(&friend, &["push", "-q", "origin", "HEAD"]).unwrap();
+            commit(&me, "c.txt", "c\n", "benden");
+            git_sync(root.clone(), "fetch".into()).await.unwrap();
+            let s = git_status(root.clone()).await.unwrap();
+            assert_eq!((s.ahead, s.behind), (1, 1));
+            assert!(git_sync(root.clone(), "pull".into()).await.is_err());
+            git_sync(root.clone(), "pull-merge".into()).await.unwrap();
+            assert!(me.join("b.txt").exists() && me.join("c.txt").exists());
+            git_sync(root.clone(), "push".into()).await.unwrap();
+
+            // The same line on both sides: a readable message and conflicted files in the list
+            git(&friend, &["pull", "-q"]).unwrap();
+            commit(&friend, "a.txt", "arkadas\n", "ayni satir");
+            git(&friend, &["push", "-q", "origin", "HEAD"]).unwrap();
+            commit(&me, "a.txt", "ben\n", "ayni satir");
+            let e = git_sync(root.clone(), "pull-merge".into()).await.unwrap_err();
+            assert!(e.contains("1 dosyada çakıştı"), "{e}");
+            assert_eq!(git_status(root.clone()).await.unwrap().changes[0].status, "C");
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        });
+    }
+
+    #[test]
     fn end_to_end_on_temp_repo() {
         tauri::async_runtime::block_on(async {
             let dir = std::env::temp_dir().join(format!("kite-git-{}", std::process::id()));
@@ -451,6 +613,44 @@ mod tests {
 
             git_switch(root.clone(), "yeni".into(), true).await.unwrap();
             assert_eq!(git_branches(root.clone()).await.unwrap().current.as_deref(), Some("yeni"));
+            std::fs::remove_dir_all(&dir).unwrap();
+        });
+    }
+
+    /// Keeping our own side of a conflict leaves nothing to list, but the merge still has to end
+    #[test]
+    fn a_merge_can_be_finished_or_given_up() {
+        tauri::async_runtime::block_on(async {
+            let dir = std::env::temp_dir().join(format!("kite-merge-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = |args: &[&str]| git(&dir, args);
+            run(&["init", "-q", "-b", "main"]).unwrap();
+            run(&["config", "user.name", "ben"]).unwrap();
+            run(&["config", "user.email", "t@t"]).unwrap();
+            let save = |text: &str| {
+                std::fs::write(dir.join("a.txt"), text).unwrap();
+                run(&["add", "-A"]).unwrap();
+                run(&["commit", "-q", "-m", text]).unwrap();
+            };
+            save("ilk");
+            run(&["switch", "-q", "-c", "diger"]).unwrap();
+            save("onlar");
+            run(&["switch", "-q", "main"]).unwrap();
+            save("biz");
+            let root = dir.to_string_lossy().into_owned();
+            assert!(run(&["merge", "diger"]).is_err());
+            assert!(git_status(root.clone()).await.unwrap().merging.is_some());
+            git_merge_abort(root.clone()).await.unwrap();
+            assert!(git_status(root.clone()).await.unwrap().merging.is_none());
+
+            assert!(run(&["merge", "diger"]).is_err());
+            std::fs::write(dir.join("a.txt"), "biz").unwrap();
+            run(&["add", "-A"]).unwrap();
+            let s = git_status(root.clone()).await.unwrap();
+            assert!(s.changes.is_empty());
+            git_commit(root.clone(), s.merging.unwrap(), true).await.unwrap();
+            assert!(git_status(root).await.unwrap().merging.is_none());
             std::fs::remove_dir_all(&dir).unwrap();
         });
     }

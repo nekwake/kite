@@ -42,10 +42,10 @@ export function defineMonacoTheme(accent: string) {
     inherit: true,
     rules: [],
     colors: {
-      "editor.background": "#181818",
-      "editorGutter.background": "#181818",
+      "editor.background": "#121314",
+      "editorGutter.background": "#121314",
       "editor.lineHighlightBackground": "#ffffff08",
-      "editorLineNumber.foreground": "#5a5a5a",
+      "editorLineNumber.foreground": "#7d7d7d",
       "editorLineNumber.activeForeground": "#c8c8c8",
       "editorIndentGuide.background1": "#ffffff10",
       "editorWidget.background": "#202020",

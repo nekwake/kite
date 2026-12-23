@@ -3,20 +3,18 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { t } from "../lib/i18n";
 import { Icon } from "../lib/icons";
 import { Commit, CommitInfo, FileChange, git } from "../lib/api";
-import { computeGraph, GraphRow, LANE_COLORS } from "../lib/graph";
+import { computeGraph, describeRefs, GraphRow, RefInfo } from "../lib/graph";
 import { FileIcon } from "../lib/fileIcons";
 import { KiteLoader } from "./KiteLogo";
 
 const ROW = 26;
-/** Lane spacing: tighter in the sidebar, like VS Code's graph */
-const LANE = 14;
-const COMPACT_LANE = 11;
+const COMPACT_ROW = 24;
+const LANE = 11;
 const FILE_ROW = 24;
 
-const laneX = (i: number, lane = LANE) => 7 + i * lane;
-/** Lanes a row actually uses, so the message starts right after them */
-const rowLanes = (r: GraphRow) => Math.max(r.before.length, r.after.length, r.col + 1);
-const laneColor = (i: number) => LANE_COLORS[i % LANE_COLORS.length];
+const laneX = (i: number) => LANE * (i + 1);
+/** Room for the lanes a row really uses, so the message starts right after them */
+const rowWidth = (r: GraphRow) => LANE * (Math.max(r.input.length, r.output.length, r.col + 1) + 1);
 
 type Props = {
   root: string;
@@ -25,22 +23,33 @@ type Props = {
   compact?: boolean;
   /** Changes when the repo moves (commit, pull, checkout) to reload the log */
   refreshKey?: string;
+  /** The current branch's remote branch, like "origin/main" */
+  upstream?: string | null;
 };
 
-export function GitHistory({ root, onOpenDiff, compact, refreshKey }: Props) {
+export function GitHistory({ root, onOpenDiff, compact, refreshKey, upstream }: Props) {
   const [commits, setCommits] = useState<Commit[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Commit | null>(null);
   const [files, setFiles] = useState<FileChange[] | null>(null);
-  const hover = useCommitHover(root);
 
+  // Only the newest request may fill the list (a slow one can belong to another project)
+  const seq = useRef(0);
   const load = useCallback(async () => {
+    const n = ++seq.current;
     try {
-      setCommits(await git.log(root));
+      const list = await git.log(root);
+      if (n !== seq.current) return;
+      setCommits(list);
       setError(null);
     } catch (e) {
-      setError(String(e));
+      if (n === seq.current) setError(String(e));
     }
+  }, [root]);
+
+  useEffect(() => {
+    setCommits(null);
+    setSelected(null);
   }, [root]);
 
   useEffect(() => {
@@ -50,11 +59,20 @@ export function GitHistory({ root, onOpenDiff, compact, refreshKey }: Props) {
   useEffect(() => {
     if (!selected) return;
     setFiles(null);
-    git.commitFiles(root, selected.hash).then(setFiles).catch(() => setFiles([]));
+    let live = true;
+    git
+      .commitFiles(root, selected.hash)
+      .then((f) => live && setFiles(f))
+      .catch(() => live && setFiles([]));
+    return () => {
+      live = false;
+    };
   }, [root, selected]);
 
-  const rows = useMemo(() => computeGraph(commits ?? []), [commits]);
-  const width = Math.max(1, ...rows.map((r) => Math.max(r.before.length, r.after.length, r.col + 1))) * LANE + 8;
+  const refs = useMemo(() => describeRefs(commits ?? [], upstream), [commits, upstream]);
+  const rows = useMemo(() => computeGraph(commits ?? [], refs), [commits, refs]);
+  const isHead = (c: Commit) => refs.get(c.hash)?.[0]?.kind === "head";
+  const hover = useCommitHover(root, refs);
 
   if (compact) {
     if (error || !commits?.length) return <div className="git-none">{error ?? (commits ? t("Henüz commit yok") : "")}</div>;
@@ -65,16 +83,18 @@ export function GitHistory({ root, onOpenDiff, compact, refreshKey }: Props) {
           return (
             <div key={row.commit.hash}>
               <div
-                className={`history-row ${open ? "selected" : ""}`}
+                className={`history-row ${open ? "selected" : ""} ${isHead(row.commit) ? "head" : ""}`}
                 onClick={() => setSelected(open ? null : row.commit)}
                 {...hover.handlers(row.commit)}
               >
-                <GraphCell row={row} width={rowLanes(row) * COMPACT_LANE + 4} lane={COMPACT_LANE} />
-                <span className="history-subject">{row.commit.subject}</span>
-                {row.commit.refs.map((r) => <RefChip key={r} name={r} />)}
+                <GraphCell row={row} height={COMPACT_ROW} head={isHead(row.commit)} />
+                <span className="history-subject">
+                  {row.commit.subject} <small>{row.commit.author}</small>
+                </span>
+                <RefChips list={refs.get(row.commit.hash)} max={2} />
               </div>
               {open && (
-                <InlineFiles row={row} width={rowLanes(row) * COMPACT_LANE + 4} lane={COMPACT_LANE} files={files} onOpen={(f) => onOpenDiff(f, row.commit.hash)} />
+                <InlineFiles row={row} files={files} onOpen={(f) => onOpenDiff(f, row.commit.hash)} />
               )}
             </div>
           );
@@ -98,15 +118,15 @@ export function GitHistory({ root, onOpenDiff, compact, refreshKey }: Props) {
         {rows.map((row) => (
           <div
             key={row.commit.hash}
-            className={`history-row ${selected?.hash === row.commit.hash ? "selected" : ""}`}
+            className={`history-row ${selected?.hash === row.commit.hash ? "selected" : ""} ${isHead(row.commit) ? "head" : ""}`}
             onClick={() => setSelected(row.commit)}
             {...hover.handlers(row.commit)}
           >
-            <GraphCell row={row} width={width} />
+            <GraphCell row={row} height={ROW} head={isHead(row.commit)} />
             <span className="history-subject">
-              {row.commit.refs.map((r) => <RefChip key={r} name={r} />)}
               {row.commit.subject}
             </span>
+            <RefChips list={refs.get(row.commit.hash)} />
             <span className="history-author">{row.commit.author}</span>
             <span className="history-date">{relativeTime(row.commit.time)}</span>
             <span className="history-hash">{row.commit.hash.slice(0, 7)}</span>
@@ -129,11 +149,25 @@ export function GitHistory({ root, onOpenDiff, compact, refreshKey }: Props) {
   );
 }
 
-function RefChip({ name }: { name: string }) {
-  const head = name.startsWith("HEAD");
+const REF_ICON = { head: "target", upstream: "cloud", base: "cloud", remote: "cloud", tag: "tag", branch: "branch" } as const;
+
+function RefChip({ info }: { info: RefInfo }) {
   return (
-    <span className={`ref ${head ? "ref-head" : name.includes("/") ? "ref-remote" : ""}`}>
-      {name.replace("HEAD -> ", "")}
+    <span className={`ref ${info.color ? "ref-named" : ""} ${info.iconOnly ? "ref-icon" : ""}`} style={info.color ? { background: info.color } : undefined} title={info.label}>
+      <Icon name={REF_ICON[info.kind]} size={12} />
+      {!info.iconOnly && <span>{info.label}</span>}
+    </span>
+  );
+}
+
+/** The branches that matter, one other name, and a count for the rest */
+function RefChips({ list, max = 3 }: { list?: RefInfo[]; max?: number }) {
+  if (!list?.length) return null;
+  const rest = list.slice(max);
+  return (
+    <span className="refs">
+      {list.slice(0, max).map((r) => <RefChip key={r.full} info={r} />)}
+      {rest.length > 0 && <span className="ref" title={rest.map((r) => r.label).join("\n")}>+{rest.length}</span>}
     </span>
   );
 }
@@ -152,12 +186,13 @@ function FileRow({ f, onOpen, indent = 0 }: { f: FileChange; onOpen: () => void;
 }
 
 /** Files of an expanded commit; the graph's lanes keep running down beside them */
-function InlineFiles({ row, width, lane, files, onOpen }: { row: GraphRow; width: number; lane: number; files: FileChange[] | null; onOpen: (f: FileChange) => void }) {
+function InlineFiles({ row, files, onOpen }: { row: GraphRow; files: FileChange[] | null; onOpen: (f: FileChange) => void }) {
   const height = (files?.length || 1) * FILE_ROW;
+  const width = rowWidth(row);
   return (
     <div className="history-inline-files">
       <svg className="history-lanes" width={width} height={height} fill="none" strokeWidth="2">
-        {row.after.map((h, i) => h && <path key={i} d={`M${laneX(i, lane)} 0V${height}`} style={{ stroke: laneColor(i) }} />)}
+        {row.output.map((l, i) => <path key={i} d={`M${laneX(i)} 0V${height}`} stroke={l.color} />)}
       </svg>
       {files === null ? (
         <div className="history-file" style={{ paddingLeft: width }}><KiteLoader size={14} /></div>
@@ -168,36 +203,56 @@ function InlineFiles({ row, width, lane, files, onOpen }: { row: GraphRow; width
   );
 }
 
-function GraphCell({ row, width, lane = LANE }: { row: GraphRow; width: number; lane?: number }) {
-  const x = (i: number) => laneX(i, lane);
-  const mid = ROW / 2;
-  const curve = (x1: number, y1: number, x2: number, y2: number) =>
-    `M${x1} ${y1} C${x1} ${(y1 + y2) / 2} ${x2} ${(y1 + y2) / 2} ${x2} ${y2}`;
+/** One row of the graph: straight lanes, and rounded corners where lines join or leave */
+function GraphCell({ row, height, head }: { row: GraphRow; height: number; head: boolean }) {
+  const { input, output, col, color, commit } = row;
+  const mid = height / 2;
+  const cx = laneX(col);
+  const R = LANE;
+  const r = 5;
   const paths: React.ReactNode[] = [];
 
-  row.before.forEach((h, i) => {
-    if (h === null) return;
-    if (h === row.commit.hash) {
-      paths.push(<path key={`in${i}`} d={curve(x(i), 0, x(row.col), mid)} style={{ stroke: laneColor(i) }} />);
-    } else {
-      // Lanes waiting for the same commit stay side by side until it is reached
-      const j = row.after[i] === h ? i : row.after.indexOf(h);
-      if (j !== -1) paths.push(<path key={`pass${i}`} d={curve(x(i), 0, x(j), ROW)} style={{ stroke: laneColor(j) }} />);
+  let out = 0;
+  input.forEach((lane, i) => {
+    const x = laneX(i);
+    if (lane.hash === commit.hash) {
+      if (i === col) {
+        paths.push(<path key={`in${i}`} d={`M${x} 0V${mid}`} stroke={lane.color} />);
+        if (commit.parents.length) out++;
+      } else {
+        // Another line that ends in this commit
+        paths.push(<path key={`in${i}`} d={`M${x} 0V${mid - R}A${R} ${R} 0 0 1 ${x - R} ${mid}H${cx}`} stroke={lane.color} />);
+      }
+      return;
     }
+    const to = laneX(out++);
+    paths.push(
+      <path
+        key={`pass${i}`}
+        d={to === x ? `M${x} 0V${height}` : `M${x} 0V${mid - r}A${r} ${r} 0 0 1 ${x - r} ${mid}H${to + r}A${r} ${r} 0 0 0 ${to} ${mid + r}V${height}`}
+        stroke={lane.color}
+      />,
+    );
   });
-  row.commit.parents.forEach((p, k) => {
-    const j = k === 0 && row.after[row.col] === p ? row.col : row.after.indexOf(p);
-    if (j !== -1) paths.push(<path key={`out${k}`} d={curve(x(row.col), mid, x(j), ROW)} style={{ stroke: laneColor(j) }} />);
-  });
+  if (commit.parents.length) paths.push(<path key="down" d={`M${cx} ${mid}V${height}`} stroke={color} />);
+  // The other sides of a merge are the last lanes going out
+  const merged = commit.parents.length - 1;
+  for (let k = 0; k < merged; k++) {
+    const i = output.length - merged + k;
+    const x = laneX(i);
+    paths.push(<path key={`merge${k}`} d={`M${cx} ${mid}H${x - R}A${R} ${R} 0 0 1 ${x} ${mid + R}V${height}`} stroke={output[i].color} />);
+  }
 
-  const merge = row.commit.parents.length > 1;
   return (
-    <svg className="graph-cell" width={width} height={ROW} fill="none" strokeWidth="2">
+    <svg className="graph-cell" width={rowWidth(row)} height={height} fill="none" strokeWidth="2">
       {paths}
-      {merge ? (
-        <circle cx={x(row.col)} cy={mid} r="4" fill="#181818" strokeWidth="2" style={{ stroke: laneColor(row.col) }} />
+      {head || merged > 0 ? (
+        <>
+          <circle className="graph-ring" cx={cx} cy={mid} r="5" stroke={color} />
+          {merged > 0 && <circle cx={cx} cy={mid} r="2" fill={color} />}
+        </>
       ) : (
-        <circle cx={x(row.col)} cy={mid} r="4" style={{ fill: laneColor(row.col) }} stroke="#181818" strokeWidth="2" />
+        <circle cx={cx} cy={mid} r="4" fill={color} />
       )}
     </svg>
   );
@@ -208,7 +263,7 @@ function GraphCell({ row, width, lane = LANE }: { row: GraphRow; width: number; 
 const infoCache = new Map<string, Promise<CommitInfo>>();
 
 /** Shows a commit card after a short hover; the card stays while the pointer is on it */
-function useCommitHover(root: string) {
+function useCommitHover(root: string, refs: Map<string, RefInfo[]>) {
   const [state, setState] = useState<{ commit: Commit; rect: DOMRect } | null>(null);
   const showTimer = useRef<number | undefined>(undefined);
   const hideTimer = useRef<number | undefined>(undefined);
@@ -237,12 +292,12 @@ function useCommitHover(root: string) {
   });
 
   const card = state && (
-    <CommitCard root={root} commit={state.commit} anchor={state.rect} onEnter={cancel} onLeave={hideSoon} />
+    <CommitCard root={root} refs={refs.get(state.commit.hash)} commit={state.commit} anchor={state.rect} onEnter={cancel} onLeave={hideSoon} />
   );
   return { handlers, card };
 }
 
-function CommitCard({ root, commit, anchor, onEnter, onLeave }: { root: string; commit: Commit; anchor: DOMRect; onEnter: () => void; onLeave: () => void }) {
+function CommitCard({ root, refs, commit, anchor, onEnter, onLeave }: { root: string; refs?: RefInfo[]; commit: Commit; anchor: DOMRect; onEnter: () => void; onLeave: () => void }) {
   const [info, setInfo] = useState<CommitInfo | null>(null);
   const [copied, setCopied] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -250,7 +305,11 @@ function CommitCard({ root, commit, anchor, onEnter, onLeave }: { root: string; 
 
   useEffect(() => {
     const key = `${root}:${commit.hash}`;
-    if (!infoCache.has(key)) infoCache.set(key, git.commitInfo(root, commit.hash));
+    if (!infoCache.has(key)) {
+      const request = git.commitInfo(root, commit.hash);
+      infoCache.set(key, request);
+      request.catch(() => infoCache.delete(key));
+    }
     let live = true;
     infoCache.get(key)!.then((i) => live && setInfo(i)).catch(() => {});
     return () => {
@@ -281,9 +340,7 @@ function CommitCard({ root, commit, anchor, onEnter, onLeave }: { root: string; 
       </div>
       <div className="commit-card-subject">{commit.subject}</div>
       {info?.body && <MessageBody text={info.body} />}
-      {commit.refs.length > 0 && (
-        <div className="commit-card-refs">{commit.refs.map((r) => <RefChip key={r} name={r} />)}</div>
-      )}
+      {!!refs?.length && <div className="commit-card-refs"><RefChips list={refs} max={12} /></div>}
       <div className="commit-card-stats">
         {info ? (
           <>

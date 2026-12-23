@@ -5,8 +5,8 @@
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
-use std::time::UNIX_EPOCH;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MARKER: &str = "kite-claude-usage";
 
@@ -57,13 +57,16 @@ fn install_script() -> Result<String, String> {
         ))
     } else {
         let script = dir.join(format!("{MARKER}.sh"));
-        std::fs::write(
-            &script,
-            "#!/bin/sh\n# Written by Kite: keeps Claude Code's usage limits for Kite's status bar\n\
+        let text = "#!/bin/sh\n# Written by Kite: keeps Claude Code's usage limits for Kite's status bar\n\
              d=\"$HOME/.kite\"; mkdir -p \"$d\"\n\
-             cat > \"$d/claude-usage.json.tmp\" && mv \"$d/claude-usage.json.tmp\" \"$d/claude-usage.json\"\n",
-        )
-        .map_err(|e| e.to_string())?;
+             cat > \"$d/claude-usage.json.tmp\" && mv \"$d/claude-usage.json.tmp\" \"$d/claude-usage.json\"\n\
+             # New sessions report no limits at first, so the last report that had them is kept too\n\
+             if grep -q '\"rate_limits\"' \"$d/claude-usage.json\"; then\n\
+             cp \"$d/claude-usage.json\" \"$d/claude-limits.json.tmp\" && mv \"$d/claude-limits.json.tmp\" \"$d/claude-limits.json\"\nfi\n";
+        if std::fs::read_to_string(&script).is_ok_and(|s| s == text) {
+            return Ok(script.to_string_lossy().into_owned());
+        }
+        std::fs::write(&script, text).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -84,23 +87,69 @@ pub struct Usage {
     updated: Option<u64>,
 }
 
+fn modified(file: &Path) -> u64 {
+    std::fs::metadata(file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
+fn limits_in(file: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    data.get("rate_limits").filter(|v| !v.is_null()).cloned()
+}
+
+/// A new session reports no limits until its first reply, and that report replaces the
+/// previous one, so the last report with limits is kept beside it. Reports from before
+/// `since` belong to another account.
+fn known_limits(dir: &Path, since: u64) -> Option<Value> {
+    let (now, last) = (dir.join("claude-usage.json"), dir.join("claude-limits.json"));
+    let fresh = |f: &Path| if modified(f) >= since { limits_in(f) } else { None };
+    if let Some(v) = fresh(&now) {
+        // The macOS script keeps the copy itself; Windows' one-liner doesn't
+        if modified(&now) > modified(&last) {
+            let _ = std::fs::copy(&now, &last);
+        }
+        return Some(v);
+    }
+    fresh(&last)
+}
+
+/// When the signed-in account was last seen to change (Unix seconds); 0 if it never did
+fn account_since(dir: &Path, email: Option<&str>, now: u64) -> u64 {
+    let file = dir.join("claude-account");
+    let saved = std::fs::read_to_string(&file).unwrap_or_default();
+    let (who, since) = saved.split_once('\n').unwrap_or(("", "0"));
+    let since = since.trim().parse().unwrap_or(0);
+    match email {
+        Some(e) if e != who => {
+            let since = if who.is_empty() { 0 } else { now };
+            let _ = std::fs::write(&file, format!("{e}\n{since}"));
+            since
+        }
+        _ => since,
+    }
+}
+
 #[tauri::command]
 pub async fn claude_usage() -> Result<Usage, String> {
     let settings = read_settings()?;
     let enabled = is_ours(&settings);
-    let file = kite_dir()?.join("claude-usage.json");
-    let data: Option<Value> = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok());
-    let updated = std::fs::metadata(&file)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs());
+    let dir = kite_dir()?;
+    if enabled && cfg!(unix) {
+        // Installs from an older Kite get the current script
+        let _ = install_script();
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let since = account_since(&dir, crate::accounts::claude_email().as_deref(), now);
+    let rate_limits = known_limits(&dir, since);
+    let updated = Some(modified(&dir.join("claude-usage.json"))).filter(|&t| t > 0);
     Ok(Usage {
         enabled,
         other_status_line: !enabled && settings.get("statusLine").is_some(),
-        rate_limits: data.and_then(|d| d.get("rate_limits").cloned()),
+        rate_limits,
         updated,
     })
 }
@@ -126,4 +175,31 @@ pub async fn claude_usage_disable() -> Result<(), String> {
         write_settings(&settings)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_survive_a_new_session_but_not_a_new_account() {
+        let dir = std::env::temp_dir().join(format!("kite-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = |v: Value| std::fs::write(dir.join("claude-usage.json"), v.to_string()).unwrap();
+        assert_eq!(known_limits(&dir, 0), None);
+        let limits = json!({ "five_hour": { "used_percentage": 42 } });
+        report(json!({ "rate_limits": limits }));
+        assert_eq!(known_limits(&dir, 0), Some(limits.clone()));
+        report(json!({ "model": "x" }));
+        assert_eq!(known_limits(&dir, 0), Some(limits));
+
+        assert_eq!(account_since(&dir, Some("a@x"), 100), 0);
+        assert_eq!(account_since(&dir, None, 150), 0);
+        let later = modified(&dir.join("claude-usage.json")) + 5;
+        assert_eq!(account_since(&dir, Some("b@x"), later), later);
+        assert_eq!(account_since(&dir, Some("b@x"), later + 9), later);
+        assert_eq!(known_limits(&dir, later), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

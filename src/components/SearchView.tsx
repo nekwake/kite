@@ -58,7 +58,7 @@ export function SearchView({ root, focusNonce, onOpenMatch }: Props) {
   return (
     <div className="sidebar-section">
       <div className="sidebar-header">
-        <span>{t("ARA")}</span>
+        <span>{t("Ara")}</span>
       </div>
       <div className="search-box">
         <input

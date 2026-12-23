@@ -38,7 +38,7 @@ export function NotificationBell() {
       {open && (
         <div className="bell-panel">
           <div className="bell-head">
-            <span>{t("BİLDİRİMLER")}</span>
+            <span>{t("Bildirimler")}</span>
             <button
               className={`icon-btn ${settings.doNotDisturb ? "on" : ""}`}
               title={settings.doNotDisturb ? t("Rahatsız etme: açık") : t("Rahatsız etme")}

@@ -54,12 +54,18 @@ fn take_utf8(buf: &mut Vec<u8>) -> String {
 }
 
 #[tauri::command]
+pub fn shells() -> Vec<String> {
+    crate::platform::shells()
+}
+
+#[tauri::command]
 pub fn pty_spawn(
     app: AppHandle,
     state: State<PtyState>,
     cwd: String,
     cols: u16,
     rows: u16,
+    shell: Option<String>,
     on_event: Channel<PtyEvent>,
 ) -> Result<u32, String> {
     let pair = native_pty_system()
@@ -67,7 +73,7 @@ pub fn pty_spawn(
         .map_err(err)?;
 
     // A login shell on macOS so PATH from ~/.zprofile is loaded even when launched from Finder
-    let (shell, args) = crate::platform::default_shell();
+    let (shell, args) = crate::platform::shell_or_default(shell);
     let mut cmd = CommandBuilder::new(&shell);
     cmd.args(&args);
     cmd.cwd(&cwd);

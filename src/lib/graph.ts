@@ -1,32 +1,76 @@
 import type { Commit } from "./api";
 
-/** Lane layout for one history row. Lanes hold the hash each one is waiting for. */
-export type GraphRow = { commit: Commit; col: number; before: (string | null)[]; after: (string | null)[] };
+// The graph's colours are its own: they mean the same thing whatever accent is picked.
+// Blue is the branch you are on, purple its remote, orange the main branch on the remote.
+export const HEAD_COLOR = "#59a4f9";
+export const UPSTREAM_COLOR = "#b180d7";
+export const BASE_COLOR = "#ea6a1a";
+const LANE_COLORS = ["#ffb000", "#e0448c", "#40b0a6", "#b66dff", "#7fbf4d"];
 
-export function computeGraph(commits: Commit[]): GraphRow[] {
-  let lanes: (string | null)[] = [];
-  return commits.map((commit) => {
-    const before = lanes.slice();
-    let col = lanes.indexOf(commit.hash);
-    const after = lanes.slice();
-    if (col === -1) {
-      // A branch tip nobody pointed at yet: take the first free lane
-      col = after.indexOf(null);
-      if (col === -1) col = after.length;
-    }
-    // Every lane that was waiting for this commit ends here
-    for (let i = 0; i < after.length; i++) if (after[i] === commit.hash) after[i] = null;
-    after[col] = commit.parents[0] ?? null;
-    for (const p of commit.parents.slice(1)) {
-      if (after.includes(p)) continue;
-      const free = after.indexOf(null);
-      if (free === -1) after.push(p);
-      else after[free] = p;
-    }
-    while (after.length && after[after.length - 1] === null) after.pop();
-    lanes = after;
-    return { commit, col, before, after };
-  });
+/** A line in the graph and the commit it runs to */
+export type Lane = { hash: string; color: string };
+/** One history row: the lanes entering it from above and leaving it below */
+export type GraphRow = { commit: Commit; col: number; color: string; input: Lane[]; output: Lane[] };
+
+export type RefKind = "head" | "upstream" | "base" | "remote" | "tag" | "branch";
+export type RefInfo = { full: string; label: string; kind: RefKind; color?: string; /** Only the remote's copy of a branch shown beside it */ iconOnly?: boolean };
+
+const ORDER: RefKind[] = ["head", "upstream", "base", "branch", "remote", "tag"];
+const COLOR: Partial<Record<RefKind, string>> = { head: HEAD_COLOR, upstream: UPSTREAM_COLOR, base: BASE_COLOR };
+
+const fullName = (name: string) => name.replace(/^(HEAD -> |tag: )/, "");
+
+/** The remote's main branch: where origin/HEAD points, otherwise origin/main or origin/master */
+function baseRef(commits: Commit[]): string | null {
+  const remotes = commits.map((c) => c.refs.map(fullName).filter((r) => r.startsWith("refs/remotes/")));
+  const isMain = (r: string) => /\/(main|master)$/.test(r);
+  const atHead = remotes.find((rs) => rs.some((r) => r.endsWith("/HEAD")))?.filter((r) => !r.endsWith("/HEAD"));
+  return atHead?.find(isMain) ?? atHead?.[0] ?? remotes.flat().find((r) => /^refs\/remotes\/origin\//.test(r) && isMain(r)) ?? null;
 }
 
-export const LANE_COLORS = ["var(--accent)", "#4c8dff", "#e5a33a", "#3fbf7f", "#d670d6", "#f06a6a", "#29b8db", "#c8b04a"];
+/** Names on every commit, the important ones first. `upstream` is like "origin/main" */
+export function describeRefs(commits: Commit[], upstream?: string | null): Map<string, RefInfo[]> {
+  const up = upstream ? `refs/remotes/${upstream}` : null;
+  const base = baseRef(commits);
+  const out = new Map<string, RefInfo[]>();
+  for (const c of commits) {
+    if (!c.refs.length) continue;
+    const locals = new Set(c.refs.map(fullName).filter((r) => r.startsWith("refs/heads/")).map((r) => r.slice(11)));
+    const list = c.refs
+      .filter((r) => !/^refs\/remotes\/.*\/HEAD$/.test(r))
+      .map((r): RefInfo => {
+        const full = fullName(r);
+        const remote = full.startsWith("refs/remotes/");
+        const kind: RefKind = r.startsWith("HEAD") ? "head" : full === up ? "upstream" : full === base ? "base" : remote ? "remote" : full.startsWith("refs/tags/") ? "tag" : "branch";
+        const label = full.replace(/^refs\/(heads|remotes|tags)\//, "");
+        return { full, label, kind, color: COLOR[kind], iconOnly: remote && locals.has(label.slice(label.indexOf("/") + 1)) };
+      })
+      .sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind));
+    out.set(c.hash, list);
+  }
+  return out;
+}
+
+export function computeGraph(commits: Commit[], refs: Map<string, RefInfo[]>): GraphRow[] {
+  const named = (hash: string) => refs.get(hash)?.find((r) => r.color)?.color;
+  let next = 0;
+  const newColor = () => LANE_COLORS[next++ % LANE_COLORS.length];
+  let lanes: Lane[] = [];
+  return commits.map((commit) => {
+    const input = lanes;
+    const [first, ...others] = commit.parents;
+    const at = input.findIndex((l) => l.hash === commit.hash);
+    const col = at === -1 ? input.length : at;
+    const color = named(commit.hash) ?? input[at]?.color ?? newColor();
+    // The first parent carries this commit's line on; other lines that ran here end
+    const output: Lane[] = [];
+    input.forEach((l, i) => {
+      if (l.hash !== commit.hash) output.push(l);
+      else if (i === col && first) output.push({ hash: first, color });
+    });
+    if (at === -1 && first) output.push({ hash: first, color });
+    for (const p of others) output.push({ hash: p, color: named(p) ?? newColor() });
+    lanes = output;
+    return { commit, col, color, input, output };
+  });
+}

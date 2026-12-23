@@ -43,6 +43,11 @@ export function resetTime(w?: Window): Date | null {
   return isNaN(d.getTime()) ? null : d;
 }
 
-export const pct = (w?: Window) => (typeof w?.used_percentage === "number" ? Math.round(w.used_percentage) : null);
+/** Null once the window has reset: the last reported number no longer holds */
+export const pct = (w?: Window) => {
+  const reset = resetTime(w);
+  if (typeof w?.used_percentage !== "number" || (reset && reset.getTime() < Date.now())) return null;
+  return Math.round(w.used_percentage);
+};
 
 export const level = (p: number | null) => (p === null ? "" : p >= 90 ? "high" : p >= 70 ? "mid" : "low");

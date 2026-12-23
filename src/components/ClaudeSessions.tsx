@@ -76,7 +76,7 @@ export function ClaudeSessions({ root, visible, openSessionIds, onResume, onNew 
   return (
     <div className="sidebar-section">
       <div className="sidebar-header">
-        <span>{t("CLAUDE OTURUMLARI")}</span>
+        <span>{t("Claude oturumları")}</span>
         <div className="header-actions">
           <button className="icon-btn" onClick={load} title={t("Yenile")}><Icon name="refresh" /></button>
         </div>

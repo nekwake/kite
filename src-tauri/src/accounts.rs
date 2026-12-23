@@ -67,15 +67,22 @@ pub async fn github_account() -> GithubAccount {
     GithubAccount { installed: true, login: field("login"), name: field("name"), avatar_url: field("avatar_url") }
 }
 
+fn claude_profile() -> Option<Value> {
+    let file = crate::platform::home_dir()?.join(".claude.json");
+    let all: Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+    all.get("oauthAccount").cloned()
+}
+
+pub fn claude_email() -> Option<String> {
+    claude_profile()?.get("emailAddress")?.as_str().map(String::from)
+}
+
 #[tauri::command]
 pub async fn claude_account() -> ClaudeAccount {
     let bin = find_cli("claude");
     let version = bin.as_deref().and_then(|b| run(b, &["--version"])).map(|v| v.replace(" (Claude Code)", ""));
     // Claude Code keeps the signed-in account's profile (not its token) in ~/.claude.json
-    let account: Option<Value> = crate::platform::home_dir()
-        .and_then(|h| std::fs::read_to_string(h.join(".claude.json")).ok())
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("oauthAccount").cloned());
+    let account = claude_profile();
     let field = |k: &str| account.as_ref().and_then(|a| a.get(k)).and_then(Value::as_str).map(String::from);
     ClaudeAccount {
         installed: bin.is_some(),

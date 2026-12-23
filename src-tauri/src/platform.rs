@@ -49,11 +49,57 @@ pub fn default_shell() -> (String, Vec<String>) {
     }
 }
 
+/// Shells the user can choose for new terminals, the default one first
+pub fn shells() -> Vec<String> {
+    let mut list = vec![default_shell().0];
+    let more: Vec<String> = if cfg!(windows) {
+        ["powershell.exe", "cmd.exe"].map(String::from).to_vec()
+    } else {
+        let known = std::fs::read_to_string("/etc/shells").unwrap_or_default();
+        let listed = known.lines().map(str::trim).filter(|l| l.starts_with('/')).map(String::from);
+        // Homebrew's fish is often missing from /etc/shells
+        listed.chain(["/opt/homebrew/bin/fish", "/usr/local/bin/fish"].map(String::from)).filter(|p| Path::new(p).exists()).collect()
+    };
+    for s in more {
+        if !list.contains(&s) {
+            list.push(s);
+        }
+    }
+    list
+}
+
+/// The chosen shell if it is still installed, otherwise the default one
+pub fn shell_or_default(choice: Option<String>) -> (String, Vec<String>) {
+    match choice.filter(|c| shells().contains(c)) {
+        Some(c) if cfg!(windows) => {
+            let args = if c.eq_ignore_ascii_case("cmd.exe") { vec![] } else { vec!["-NoLogo".into()] };
+            (c, args)
+        }
+        Some(c) => (c, vec!["-l".into()]),
+        None => default_shell(),
+    }
+}
+
 /// Shows a file in Finder / Explorer
 pub fn reveal(path: &str) -> std::io::Result<()> {
     if cfg!(windows) {
         command("explorer").arg(format!("/select,{}", path.replace('/', "\\"))).spawn().map(|_| ())
     } else {
         command("open").args(["-R", path]).status().map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_shell_falls_back() {
+        let list = shells();
+        assert_eq!(list[0], default_shell().0);
+        assert_eq!(shell_or_default(Some("/yok/fish".into())), default_shell());
+        assert_eq!(shell_or_default(None), default_shell());
+        let last = list.last().unwrap().clone();
+        assert_eq!(shell_or_default(Some(last.clone())).0, last);
     }
 }

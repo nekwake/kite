@@ -54,6 +54,7 @@ export function TerminalPanel(props: Props) {
     setWeights((w) => ({ ...w, [a]: wa, [b]: wb }));
   };
   const active = tabs.find((t) => t.id === activeId);
+  const showList = tabs.reduce((n, t) => n + t.panes.length, 0) > 1;
   // A new split takes focus, like VS Code
   const paneCount = active?.panes.length ?? 0;
   useEffect(() => {
@@ -127,8 +128,9 @@ export function TerminalPanel(props: Props) {
         </div>
 
         {/* Terminal list on the right, like VS Code; split panes are grouped with ┌ └ */}
-        <Resizer dir="x" onDrag={(d) => setListW((w) => Math.min(420, Math.max(110, w - d)))} />
-        <div className="term-list" style={{ width: listW }}>
+        {/* A single terminal needs no list; the shell gets the room */}
+        {showList && <Resizer dir="x" onDrag={(d) => setListW((w) => Math.min(420, Math.max(110, w - d)))} />}
+        <div className="term-list" style={{ width: listW, display: showList ? undefined : "none" }}>
           {tabs.map((t) =>
             t.panes.map((p, i) => (
               <div

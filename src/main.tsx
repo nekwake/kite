@@ -4,6 +4,7 @@ import "./lib/monaco";
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
 import { applyAccent, storedAccent } from "./lib/theme";
+import { loadBundledFont } from "./lib/fonts";
 import App from "./App";
 
 // Hide the WebView's browser menu (Reload, Inspect Element…). Text fields keep
@@ -19,4 +20,4 @@ document.addEventListener("contextmenu", (e) => {
 applyAccent(storedAccent(), false);
 
 // No StrictMode: its double-mount would spawn every shell twice in dev
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(<App />);
+loadBundledFont().then(() => ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(<App />));

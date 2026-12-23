@@ -6,10 +6,10 @@ import type * as monaco from "monaco-editor";
 import { languageFor } from "../lib/monaco";
 import { isDirty, Tab, TabGroup, tabTitle } from "../lib/tabs";
 import { useSettings } from "../lib/settings";
+import { editorFont, fontStack } from "../lib/fonts";
 import { FileIcon } from "../lib/fileIcons";
 import { basename, git } from "../lib/api";
 import { gutterDecorations, lineChanges } from "../lib/gitGutter";
-import { startDrag } from "../lib/drag";
 import { modelPath } from "../lib/platform";
 import { KiteMark } from "./KiteLogo";
 import { TerminalSlot } from "./TerminalPanel";
@@ -23,15 +23,14 @@ type Props = {
   tabs: Tab[];
   activeId: string | null;
   focused: boolean;
-  /** Main group only: show the "drop here to split" zone while a tab is dragged */
-  canSplit: boolean;
   onFocus: () => void;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onChange: (path: string, content: string) => void;
   onCursor: (line: number, col: number) => void;
-  onMoveTab: (id: string, group: TabGroup, beforeId?: string) => void;
+  onDragTab: (e: React.PointerEvent, tab: Tab) => void;
   onNewFile: () => void;
+  onNewClaude: () => void;
   onTerminalExit: (id: string) => void;
   reveal: Reveal | null;
   renderHistory: () => ReactNode;
@@ -45,7 +44,6 @@ type Props = {
 };
 
 const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
-  fontFamily: "'SF Mono', Menlo, monospace",
   smoothScrolling: true,
   cursorSmoothCaretAnimation: "on",
   renderLineHighlight: "line",
@@ -53,7 +51,6 @@ const EDITOR_OPTIONS: monaco.editor.IStandaloneEditorConstructionOptions = {
   padding: { top: 8 },
   automaticLayout: true,
   bracketPairColorization: { enabled: true },
-  stickyScroll: { enabled: true },
 };
 
 export function EditorArea(props: Props) {
@@ -68,6 +65,12 @@ export function EditorArea(props: Props) {
     minimap: { enabled: settings.minimap },
     wordWrap: settings.wordWrap ? "on" : "off",
     tabSize: settings.tabSize,
+    fontFamily: fontStack(editorFont(settings)),
+    fontLigatures: settings.fontLigatures,
+    lineNumbers: settings.lineNumbers,
+    cursorStyle: settings.cursorStyle,
+    renderWhitespace: settings.renderWhitespace ? "all" : "selection",
+    stickyScroll: { enabled: settings.stickyScroll },
   };
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
 
@@ -116,28 +119,9 @@ export function EditorArea(props: Props) {
     return () => clearTimeout(t);
   }, [base, content, filePath, editorTick]);
 
-  const dragTab = (e: React.PointerEvent, t: Tab) =>
-    startDrag(
-      e,
-      tabTitle(t),
-      "[data-tab-drop]",
-      (target) => {
-        const el = target as HTMLElement;
-        props.onMoveTab(t.id, el.dataset.tabDrop as TabGroup, el.dataset.tabBefore);
-      },
-      "dragging-tab",
-    );
-
-  const splitZone = props.canSplit && (
-    <div className="split-zone" data-tab-drop="right">
-      <span>{tr("Sağ panele taşı")}</span>
-    </div>
-  );
-
   if (!active) {
     return (
-      <div className="editor-empty" data-tab-drop={group} onMouseDown={props.onFocus}>
-        {splitZone}
+      <div className="editor-empty" onMouseDown={props.onFocus}>
         <div className="brand brand-faded"><KiteMark size={72} /></div>
         <div className="shortcuts">
           <span>{tr("Dosyaya git")}</span><kbd>{tr("⌘P")}</kbd>
@@ -158,14 +142,13 @@ export function EditorArea(props: Props) {
 
   return (
     <div className={`editor-area ${props.focused ? "focused" : ""}`} onMouseDownCapture={props.onFocus}>
-      <div className="tabs" data-tab-drop={group}>
+      <div className="tabs" data-tab-strip={group}>
         {tabs.map((t) => (
           <div
             key={t.id}
             className={`tab ${t.id === activeId ? "active" : ""} tab-${t.kind} ${t.kind === "file" && t.preview ? "preview" : ""}`}
-            data-tab-drop={group}
-            data-tab-before={t.id}
-            onPointerDown={(e) => dragTab(e, t)}
+            data-tab-id={t.id}
+            onPointerDown={(e) => props.onDragTab(e, t)}
             onClick={() => onSelect(t.id)}
             onAuxClick={(e) => e.button === 1 && onClose(t.id)}
             onDoubleClick={() => props.onPin(t.id)}
@@ -176,7 +159,8 @@ export function EditorArea(props: Props) {
             {t.kind === "file" && (t.untitled ? <Icon name="file" size={15} className="tab-icon" /> : <FileIcon name={basename(t.path)} />)}
             {t.kind === "diff" && <span className="tab-icon">±</span>}
             {t.kind === "history" && <Icon name="history" size={15} className="tab-icon" />}
-            {t.kind === "terminal" && <Icon name="sparkle" size={15} className="tab-icon tab-icon-claude" />}
+            {t.kind === "terminal" &&
+              (t.command?.startsWith("claude") ? <Icon name="claude" size={14} className="tab-icon icon-claude" /> : <Icon name="terminal" size={15} className="tab-icon" />)}
             {t.kind === "chat" && <Icon name="chat" size={15} className="tab-icon tab-icon-claude" />}
             <span>{tabTitle(t)}</span>
             <button
@@ -192,7 +176,12 @@ export function EditorArea(props: Props) {
             </button>
           </div>
         ))}
-        <button className="tab-new" onClick={props.onNewFile} title={tr("Yeni dosya (⌘N)")}><Icon name="plus" size={17} /></button>
+        {/* Beside a Claude session, + opens another one */}
+        <button
+          className="tab-new"
+          onClick={active.kind === "terminal" ? props.onNewClaude : props.onNewFile}
+          title={tr(active.kind === "terminal" ? "Yeni Claude oturumu (⌘L)" : "Yeni dosya (⌘N)")}
+        ><Icon name="plus" size={17} /></button>
       </div>
       {activeFile && (
         <div className="breadcrumbs">
@@ -212,8 +201,7 @@ export function EditorArea(props: Props) {
             ))}
         </div>
       )}
-      <div className="editor-host" data-tab-drop={group}>
-        {splitZone}
+      <div className="editor-host">
         {active.kind === "file" && (
           <Editor
             theme="kite-dark"

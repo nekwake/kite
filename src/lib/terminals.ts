@@ -12,6 +12,8 @@ import { getSettings, Settings } from "./settings";
 import { DROP_ATTR, DROP_EVENT } from "./drag";
 import { notifyFromTerminal } from "./notify";
 import { t } from "./i18n";
+import { fontStack } from "./fonts";
+import { isWindows } from "./platform";
 
 export type TerminalSession = {
   el: HTMLDivElement;
@@ -22,16 +24,40 @@ export type TerminalSession = {
 
 // VS Code's dark terminal palette; yellow is warmed to amber so it never reads as the accent
 const THEME = {
-  background: "#141414",
+  background: "#121314",
   foreground: "#cccccc",
-  cursorAccent: "#141414",
+  cursorAccent: "#121314",
   selectionBackground: "#ffffff30",
   black: "#000000", red: "#cd3131", green: "#0dbc79", yellow: "#e5a50a",
   blue: "#2472c8", magenta: "#bc3fbc", cyan: "#11a8cd", white: "#e5e5e5",
-  brightBlack: "#666666", brightRed: "#f14c4c", brightGreen: "#23d18b",
+  brightBlack: "#8a8a8a", brightRed: "#f14c4c", brightGreen: "#23d18b",
   brightYellow: "#f5c242", brightBlue: "#3b8eea", brightMagenta: "#d670d6",
   brightCyan: "#29b8db", brightWhite: "#ffffff",
 };
+
+/** The settings a running terminal can take over at once */
+const liveOptions = (s: Settings, claude: boolean) => ({
+  fontFamily: fontStack(s.terminalFont),
+  fontSize: claude ? s.claudeFontSize : s.terminalFontSize,
+  lineHeight: s.terminalLineHeight,
+  cursorStyle: s.terminalCursor,
+  cursorBlink: s.terminalCursorBlink,
+  scrollback: s.terminalScrollback,
+  macOptionIsMeta: s.optionIsMeta,
+});
+
+/** The command line for a Claude session, with the choices made in the settings */
+export function claudeCommand(sessionId?: string): string {
+  const s = getSettings();
+  const parts = ["claude"];
+  // Claude sends no notifications to terminals it doesn't know; Kite understands
+  // iTerm2's kind. PowerShell would mangle the quotes, so Windows goes without.
+  if (s.notifyTerminal && !isWindows) parts.push(`--settings '{"preferredNotifChannel":"iterm2"}'`);
+  if (s.claudeModel) parts.push(`--model ${s.claudeModel}`);
+  if (s.claudeMode) parts.push(`--permission-mode ${s.claudeMode}`);
+  if (sessionId) parts.push(`--resume ${sessionId}`);
+  return parts.join(" ");
+}
 
 /** Text to type for dropped paths: `@relative` mentions for Claude, quoted paths for a shell */
 export function pathsForTerminal(paths: string[], cwd: string, claude: boolean): string {
@@ -51,14 +77,10 @@ export function createTerminal(opts: { cwd: string; command?: string; onExit: ()
   el.className = "terminal-host";
   el.setAttribute(DROP_ATTR, "");
 
+  const isClaude = !!opts.command?.startsWith("claude");
   const term = new Terminal({
-    fontFamily: "'SF Mono', Menlo, monospace",
-    fontSize: getSettings().terminalFontSize,
-    lineHeight: 1.2,
-    cursorBlink: true,
+    ...liveOptions(getSettings(), isClaude),
     allowProposedApi: true,
-    macOptionIsMeta: true,
-    scrollback: 10000,
     theme: { ...THEME, cursor: currentAccent() },
   });
   const fit = new FitAddon();
@@ -80,7 +102,8 @@ export function createTerminal(opts: { cwd: string; command?: string; onExit: ()
   // prompt is drawn at the real width (a wrong width leaves stray "%" lines)
   const spawn = () =>
     api
-      .ptySpawn(opts.cwd, term.cols, term.rows, (e) => {
+      // Commands Kite types itself need the usual PATH, so they stay in the system's shell
+      .ptySpawn(opts.cwd, term.cols, term.rows, opts.command ? "" : getSettings().shell, (e) => {
         if (e.type === "output") term.write(e.data);
         else if (!disposed) opts.onExit();
       })
@@ -100,7 +123,6 @@ export function createTerminal(opts: { cwd: string; command?: string; onExit: ()
   });
 
   // Notifications: OSC 9 (iTerm2, used by Claude Code), OSC 777 (rxvt), and the bell
-  const isClaude = !!opts.command?.startsWith("claude");
   const who = isClaude ? "Claude" : `Terminal · ${opts.cwd.split("/").pop()}`;
   term.parser.registerOscHandler(9, (data) => {
     // OSC 9;4 is progress reporting, not a message
@@ -117,6 +139,13 @@ export function createTerminal(opts: { cwd: string; command?: string; onExit: ()
   term.onData((data) => ptyId !== null && api.ptyWrite(ptyId, data));
   term.onResize(({ cols, rows }) => ptyId !== null && api.ptyResize(ptyId, cols, rows));
 
+  // Copied when the mouse is let go, not on every step of the drag
+  const onMouseUp = () => {
+    const text = getSettings().copyOnSelect ? term.getSelection() : "";
+    if (text) navigator.clipboard.writeText(text).catch(() => {});
+  };
+  el.addEventListener("mouseup", onMouseUp);
+
   const ro = new ResizeObserver(refit);
   ro.observe(el);
 
@@ -124,14 +153,14 @@ export function createTerminal(opts: { cwd: string; command?: string; onExit: ()
     term.options.theme = { ...THEME, cursor: (e as CustomEvent<string>).detail };
   };
   const onSettings = (e: Event) => {
-    term.options.fontSize = (e as CustomEvent<Settings>).detail.terminalFontSize;
+    Object.assign(term.options, liveOptions((e as CustomEvent<Settings>).detail, isClaude));
     refit();
   };
   // Files dragged from the tree or Finder are typed in as paths
   const onDrop = (e: Event) => {
     const paths = (e as CustomEvent<string[]>).detail;
     if (ptyId === null || !paths.length) return;
-    api.ptyWrite(ptyId, pathsForTerminal(paths, opts.cwd, !!opts.command?.startsWith("claude")));
+    api.ptyWrite(ptyId, pathsForTerminal(paths, opts.cwd, isClaude));
     term.focus();
   };
   window.addEventListener("kite-accent", onAccent);
@@ -176,5 +205,7 @@ export function pruneTerminals(liveIds: Set<string>) {
     }
   }
 }
+
+export const focusTerminal = (id: string) => registry.get(id)?.focus();
 
 export const terminalElement = (id: string) => registry.get(id)?.el ?? null;

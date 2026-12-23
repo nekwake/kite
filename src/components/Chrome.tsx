@@ -5,15 +5,18 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { t } from "../lib/i18n";
 
 import { ReactNode, useRef } from "react";
-import { Icon as LineIcon } from "../lib/icons";
+import { Icon, IconName } from "../lib/icons";
 
 /** Title bar with a centered command-center button, like VS Code; it opens ⌘P */
 export type UpdateInfo = { version: string; progress: number | null; onInstall: () => void };
 
-export function TitleBar({ label, onSearch, update }: { label: string; onSearch?: () => void; update?: UpdateInfo | null }) {
+export type LayoutToggle = { icon: IconName; title: string; on: boolean; fn: () => void };
+
+export function TitleBar({ label, onSearch, update, toggles }: { label: string; onSearch?: () => void; update?: UpdateInfo | null; toggles?: LayoutToggle[] }) {
   return (
     <div className={`titlebar ${isWindows ? "titlebar-win" : ""}`} data-tauri-drag-region>
       {isWindows && <WindowControls />}
+      <div className="titlebar-right">
       {update && (
         <button
           className="update-btn"
@@ -21,13 +24,19 @@ export function TitleBar({ label, onSearch, update }: { label: string; onSearch?
           disabled={update.progress !== null}
           title={`Kite ${update.version}`}
         >
-          <LineIcon name="download" size={13} />
+          <Icon name="download" size={13} />
           {update.progress === null ? `${t("Güncelle")} · ${update.version}` : `${t("İndiriliyor")} ${update.progress}%`}
         </button>
       )}
+      {toggles?.map((tg) => (
+        <button key={tg.icon} className={`layout-toggle ${tg.on ? "on" : ""}`} title={t(tg.title)} aria-pressed={tg.on} onClick={tg.fn}>
+          <Icon name={tg.icon} size={17} />
+        </button>
+      ))}
+      </div>
       {onSearch ? (
         <button className="command-center" onClick={onSearch} title={t("Dosyaya git (⌘P) · Komutlar (⌘⇧P)")}>
-          <LineIcon name="search" size={14} />
+          <Icon name="search" size={14} />
           <span>{label}</span>
         </button>
       ) : (
@@ -37,16 +46,7 @@ export function TitleBar({ label, onSearch, update }: { label: string; onSearch?
   );
 }
 
-const icons = {
-  files: (
-    <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5" />
-  ),
-  search: <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></>,
-  git: (
-    <><circle cx="6" cy="6" r="2.5" /><circle cx="6" cy="18" r="2.5" /><circle cx="18" cy="8" r="2.5" /><path d="M6 8.5v7M18 10.5c0 4-6 3-11 6" /></>
-  ),
-  claude: <path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z" />,
-};
+const VIEW_ICONS = { files: "file", search: "search", git: "branch", claude: "claude" } as const;
 
 export type View = "files" | "search" | "git" | "claude";
 
@@ -55,18 +55,18 @@ type ActivityProps = {
   sidebarOpen: boolean;
   gitBadge: number;
   onView: (v: View) => void;
-  onSettings: () => void;
+  account: ReactNode;
   onChat: () => void;
 };
 
-export function ActivityBar({ view, sidebarOpen, gitBadge, onView, onSettings, onChat }: ActivityProps) {
+export function ActivityBar({ view, sidebarOpen, gitBadge, onView, account, onChat }: ActivityProps) {
   const item = (v: View, title: string, badge = 0) => (
     <button
       className={`activity-item ${sidebarOpen && view === v ? "active" : ""}`}
       title={t(title)}
       onClick={() => onView(v)}
     >
-      <Icon name={v} />
+      <Icon name={VIEW_ICONS[v]} size={v === "claude" ? 20 : 22} />
       {badge > 0 && <span className="activity-badge">{badge > 99 ? "99+" : badge}</span>}
     </button>
   );
@@ -77,25 +77,11 @@ export function ActivityBar({ view, sidebarOpen, gitBadge, onView, onSettings, o
       {item("git", "Kaynak kontrolü (⌘⇧G)", gitBadge)}
       {item("claude", "Claude oturumları (⌘⇧C)")}
       <button className="activity-item" title={t("OpenRouter sohbeti (⌘⇧L)")} onClick={onChat}>
-        <LineIcon name="chat" size={20} />
+        <Icon name="chat" size={22} />
       </button>
       <div style={{ flex: 1 }} />
-      <button className="activity-item" title={t("Ayarlar (⌘,)")} onClick={onSettings}>
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="12" cy="12" r="3" />
-          <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" />
-        </svg>
-      </button>
+      {account}
     </div>
-  );
-}
-
-function Icon({ name }: { name: keyof typeof icons }) {
-  return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-      {icons[name]}
-    </svg>
   );
 }
 

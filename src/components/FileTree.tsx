@@ -4,7 +4,7 @@ import { Chevron, Icon } from "../lib/icons";
 import { listenHere } from "../lib/events";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { api, basename, dirname, Entry, relativeTo } from "../lib/api";
-import { startPathDrag } from "../lib/drag";
+import { DIR_ATTR, startPathDrag, TabTargets } from "../lib/drag";
 import { FileIcon } from "../lib/fileIcons";
 import { hasMod, revealLabel } from "../lib/platform";
 import { MenuItem } from "./ContextMenu";
@@ -15,12 +15,17 @@ type Props = {
   onOpenFile: (path: string, preview?: boolean) => void;
   decorations: { files: Map<string, string>; dirs: Set<string> };
   openMenu: (e: React.MouseEvent, items: MenuItem[]) => void;
+  /** Where a dragged file can open as a tab */
+  tabTargets: (path: string) => TabTargets;
   onRenamed: (from: string, to: string) => void;
   onDeleted: (path: string) => void;
   onOpenTerminal: (dir: string) => void;
   onSendToClaude: (paths: string[]) => void;
   onError: (msg: string) => void;
 };
+
+/** A drive's root ends in a slash, which would double in the paths under it */
+const bare = (dir: string) => dir.replace(/\/$/, "");
 
 /** Inline name field: a new entry inside `dir`, or renaming `path` */
 type Editing = { kind: "file" | "folder"; dir: string } | { kind: "rename"; path: string };
@@ -31,6 +36,8 @@ export function FileTree(props: Props) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set([root]));
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<Editing | null>(null);
+  /** The folder a dragged entry would move into */
+  const [dropDir, setDropDir] = useState<string | null>(null);
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
 
@@ -135,6 +142,49 @@ export function FileTree(props: Props) {
     }
   };
 
+  const moveInto = async (entry: Entry, dir: string) => {
+    const from = entry.path;
+    const to = `${bare(dir)}/${entry.name}`;
+    // An accidental drag shouldn't move files around, and Kite has no undo for it
+    const ok = await ask(
+      t('"{name}", "{folder}" klasörüne taşınsın mı?').replace("{name}", () => entry.name).replace("{folder}", () => basename(dir)),
+      { title: "Kite", okLabel: t("Taşı"), cancelLabel: t("Vazgeç") },
+    );
+    if (!ok) return;
+    try {
+      await api.renamePath(from, to);
+    } catch (err) {
+      return onError(String(err));
+    }
+    props.onRenamed(from, to);
+    // Open folders inside a moved folder stay open under their new path
+    const next = new Set([...expandedRef.current].map((d) => (d === from || d.startsWith(from + "/") ? to + d.slice(from.length) : d)));
+    next.add(dir);
+    setExpanded(next);
+    setSelected(to);
+    [dirname(from), ...next].forEach((d) => (d === dir || bare(d) === dirname(from) || d === to || d.startsWith(to + "/")) && load(d));
+  };
+
+  const startDrag = (e: React.PointerEvent, entry: Entry) => {
+    let over: string | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    startPathDrag(e, entry.path, entry.name, {
+      tabs: entry.isDir ? undefined : props.tabTargets(entry.path),
+      overDir: (dir) => {
+        const ok = dir !== null && bare(dir) !== dirname(entry.path) && dir !== entry.path && !dir.startsWith(entry.path + "/");
+        if (dir !== over) {
+          over = dir;
+          setDropDir(ok ? dir : null);
+          // Resting on a closed folder opens it, to reach the ones inside
+          clearTimeout(timer);
+          if (ok) timer = setTimeout(() => !expandedRef.current.has(dir) && expand(dir), 700);
+        }
+        return ok;
+      },
+      moveTo: (dir) => moveInto(entry, dir),
+    });
+  };
+
   const copy = (text: string) => navigator.clipboard.writeText(text).catch(() => {});
 
   const menuFor = (entry: Entry): MenuItem[] => {
@@ -202,7 +252,8 @@ export function FileTree(props: Props) {
           return (
             <div key={entry.path}>
               <div
-                className={`tree-row ${entry.path === activePath ? "active" : ""} ${entry.path === selected ? "selected" : ""}`}
+                className={`tree-row ${entry.path === activePath ? "active" : ""} ${entry.path === selected ? "selected" : ""} ${dropDir && dropDir !== root && (entry.path === dropDir || entry.path.startsWith(dropDir + "/")) ? "drop-into" : ""}`}
+                {...{ [DIR_ATTR]: entry.isDir ? entry.path : dirname(entry.path) }}
                 style={{ paddingLeft: 8 + depth * 12 }}
                 onClick={() => {
                   setSelected(entry.path);
@@ -214,7 +265,7 @@ export function FileTree(props: Props) {
                   setSelected(entry.path);
                   openMenu(e, menuFor(entry));
                 }}
-                onPointerDown={(e) => startPathDrag(e, [entry.path], entry.name)}
+                onPointerDown={(e) => startDrag(e, entry)}
                 title={relativeTo(root, entry.path)}
               >
                 <span className="tree-chevron">{entry.isDir && <Chevron open={isOpen} />}</span>
@@ -235,7 +286,7 @@ export function FileTree(props: Props) {
   return (
     <div className="sidebar-section">
       <div className="sidebar-header">
-        <span>{basename(root).toUpperCase()}</span>
+        <span>{basename(root)}</span>
         <div className="header-actions">
           <button className="icon-btn" onClick={() => startCreate("file", selectedDir())} title={t("Yeni dosya")}><Icon name="filePlus" /></button>
           <button className="icon-btn" onClick={() => startCreate("folder", selectedDir())} title={t("Yeni klasör")}><Icon name="folderPlus" /></button>
@@ -244,7 +295,8 @@ export function FileTree(props: Props) {
         </div>
       </div>
       <div
-        className="tree"
+        className={`tree ${dropDir === root ? "drop-into" : ""}`}
+        {...{ [DIR_ATTR]: root }}
         tabIndex={0}
         onKeyDown={onKeyDown}
         onContextMenu={(e) => e.target === e.currentTarget && openMenu(e, rootMenu)}

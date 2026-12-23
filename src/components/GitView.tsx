@@ -6,11 +6,14 @@ import { accounts, basename, Branches, FileChange, git, GitStatus } from "../lib
 import { KiteLoader } from "./KiteLogo";
 import { GitHistory } from "./GitHistory";
 import { Resizer } from "./Chrome";
+import { FetchState } from "../lib/useAutoFetch";
 
 type Props = {
   root: string;
   status: GitStatus | null;
   refresh: () => Promise<void>;
+  /** Result of the last background fetch */
+  fetchState: FetchState;
   onOpenDiff: (change: FileChange) => void;
   onOpenFile: (path: string) => void;
   onShowHistory: () => void;
@@ -27,7 +30,7 @@ const STATUS_TITLE: Record<string, string> = {
 };
 
 export function GitView(props: Props) {
-  const { root, status, refresh, onOpenDiff, onOpenFile, onShowHistory, onDiscarded, githubLogin, onConnectGithub, onOpenCommitDiff } = props;
+  const { root, status, refresh, fetchState, onOpenDiff, onOpenFile, onShowHistory, onDiscarded, githubLogin, onConnectGithub, onOpenCommitDiff } = props;
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -42,6 +45,12 @@ export function GitView(props: Props) {
     loadBranches();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [root, status?.branch]);
+
+  // A merge brings its own message; an unfinished one can be committed as it is
+  const merging = status?.merging ?? null;
+  useEffect(() => {
+    if (merging) setMessage((m) => m || merging);
+  }, [merging]);
 
   /** Runs a git action with a busy label, then refreshes the status. */
   const run = async (label: string, fn: () => Promise<unknown>) => {
@@ -60,12 +69,12 @@ export function GitView(props: Props) {
   };
 
   if (!status) {
-    return <Section title={t("KAYNAK KONTROLÜ")}><div className="git-empty"><KiteLoader size={18} /></div></Section>;
+    return <Section title={t("Kaynak kontrolü")}><div className="git-empty"><KiteLoader size={18} /></div></Section>;
   }
 
   if (!status.isRepo) {
     return (
-      <Section title={t("KAYNAK KONTROLÜ")}>
+      <Section title={t("Kaynak kontrolü")}>
         <div className="git-empty">
           <p>{t("Bu klasör bir git deposu değil.")}</p>
           <button className="primary-btn" onClick={() => run("init", () => git.init(root))}>{t("Depo oluştur")}</button>
@@ -77,7 +86,9 @@ export function GitView(props: Props) {
   const staged = status.changes.filter((c) => c.staged);
   const unstaged = status.changes.filter((c) => !c.staged);
   const commitAll = staged.length === 0;
-  const canCommit = message.trim() !== "" && status.changes.length > 0 && !busy;
+  // Committing now would record the conflict markers; the files have to be staged first
+  const conflicts = status.changes.filter((c) => c.status === "C").length;
+  const canCommit = message.trim() !== "" && (status.changes.length > 0 || merging !== null) && !conflicts && !busy;
 
   const commit = async () => {
     if (!canCommit) return;
@@ -94,11 +105,23 @@ export function GitView(props: Props) {
     if (!ok) return;
     const tracked = changes.filter((c) => c.status !== "U").map((c) => c.path);
     const fresh = changes.filter((c) => c.status === "U").map((c) => c.path);
-    await run("discard", async () => {
+    const done = await run("discard", async () => {
       if (tracked.length) await git.discard(root, tracked, false);
       if (fresh.length) await git.discard(root, fresh, true);
     });
-    onDiscarded(changes.map((c) => c.path));
+    if (done) onDiscarded(changes.map((c) => c.path));
+  };
+
+  const abortMerge = async () => {
+    const ok = await ask(t("Birleştirme iptal edilsin mi? Çakışmalarda yaptığın düzeltmeler silinir, dosyalar birleştirmeden önceki haline döner."), {
+      title: "Kite", kind: "warning", okLabel: t("Birleştirmeyi iptal et"), cancelLabel: t("Vazgeç"),
+    });
+    if (!ok) return;
+    const paths = status.changes.map((c) => c.path);
+    if (await run("merge", () => git.mergeAbort(root))) {
+      setMessage((m) => (m === merging ? "" : m));
+      onDiscarded(paths);
+    }
   };
 
   const switchBranch = async (value: string) => {
@@ -113,12 +136,28 @@ export function GitView(props: Props) {
 
   const syncLabel = [status.behind ? `↓${status.behind}` : "", status.ahead ? `↑${status.ahead}` : ""].join(" ").trim();
   const hasRemote = status.remotes.length > 0;
-  const refreshKey = `${status.branch}|${status.ahead}|${status.behind}|${status.changes.length}`;
+
+  /** Pulls; when both sides have new commits it asks before merging. False if declined. */
+  const pull = async () => {
+    await git.sync(root, "fetch-upstream");
+    const now = await git.status(root);
+    if (now.behind && now.ahead) {
+      const ok = await ask(
+        `${t("Sende gönderilmemiş")} ${now.ahead} ${t("commit, uzak depoda ise yeni")} ${now.behind} ${t("commit var. İkisi birleştirilsin mi? (merge commit'i oluşur)")}`,
+        { title: "Kite", kind: "info", okLabel: t("Birleştir"), cancelLabel: t("Vazgeç") },
+      );
+      if (!ok) return false;
+      await git.sync(root, "pull-merge");
+    } else if (now.behind) {
+      await git.sync(root, "pull");
+    }
+    return true;
+  };
 
   const sync = () =>
     run("sync", async () => {
-      if (status.behind) await git.sync(root, "pull");
-      if (status.ahead) await git.sync(root, "push");
+      if (!(await pull())) return;
+      if ((await git.status(root)).ahead) await git.sync(root, "push");
     });
 
   const doPublish = async () => {
@@ -147,7 +186,7 @@ export function GitView(props: Props) {
 
   return (
     <Section
-      title={t("KAYNAK KONTROLÜ")}
+      title={t("Kaynak kontrolü")}
       actions={
         <>
           <button className="icon-btn" title={t("Geçmişi sekmede aç")} onClick={onShowHistory}><Icon name="history" /></button>
@@ -234,6 +273,8 @@ export function GitView(props: Props) {
           </div>
         )}
         {busy && busy !== "commit" && <KiteLoader size={14} label={busyLabel(busy)} />}
+        {conflicts > 0 && <div className="git-hint">{t("Çakışan dosyalar var: düzelt, sonra + ile hazırla")}</div>}
+        {merging !== null && <button className="secondary-btn" disabled={!!busy} onClick={abortMerge}>{t("Birleştirmeyi iptal et")}</button>}
         {error && <div className="git-error">{error}</div>}
       </div>
 
@@ -254,10 +295,10 @@ export function GitView(props: Props) {
           title={t("Değişiklikler")}
           changes={unstaged}
           groupAction={unstaged.length ? { label: "+", title: "Tümünü hazırla", fn: () => run("stage", () => git.stage(root, unstaged.map((c) => c.path))) } : undefined}
-          extraGroupAction={unstaged.length ? { label: "↺", title: "Tümünü geri al", fn: () => discard(unstaged) } : undefined}
+          extraGroupAction={unstaged.length > conflicts ? { label: "↺", title: "Tümünü geri al", fn: () => discard(unstaged.filter((c) => c.status !== "C")) } : undefined}
           rowActions={(c) => [
             { label: "↗", title: "Dosyayı aç", fn: () => onOpenFile(c.path), hidden: c.status === "D" },
-            { label: "↺", title: "Değişikliği geri al", fn: () => discard([c]) },
+            { label: "↺", title: "Değişikliği geri al", fn: () => discard([c]), hidden: c.status === "C" },
             { label: "+", title: "Hazırla (stage)", fn: () => run("stage", () => git.stage(root, [c.path])) },
           ]}
           onOpen={onOpenDiff}
@@ -273,8 +314,8 @@ export function GitView(props: Props) {
           <span className="graph-actions" onClick={(e) => e.stopPropagation()}>
             {hasRemote && (
               <>
-                <button className="icon-btn" title={t("Uzak depodan getir (fetch)")} disabled={!!busy} onClick={() => run("fetch", () => git.sync(root, "fetch"))}><Icon name="fetch" /></button>
-                <button className="icon-btn" title={`Çek (pull)${status.behind ? `: ${status.behind} commit` : ""}`} disabled={!!busy || !status.upstream} onClick={() => run("pull", () => git.sync(root, "pull"))}>
+                <button className="icon-btn" title={`${t("Uzak depodan getir (fetch)")}${fetchState.at ? ` · ${t("son")}: ${new Date(fetchState.at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}` : ""}`} disabled={!!busy} onClick={() => run("fetch", () => git.sync(root, "fetch"))}><Icon name="fetch" /></button>
+                <button className="icon-btn" title={`Çek (pull)${status.behind ? `: ${status.behind} commit` : ""}`} disabled={!!busy || !status.upstream} onClick={() => run("pull", pull)}>
                   <Icon name="pull" />{status.behind || ""}
                 </button>
                 <button className="icon-btn" title={`Gönder (push)${status.ahead ? `: ${status.ahead} commit` : ""}`} disabled={!!busy || !status.upstream} onClick={() => run("push", () => git.sync(root, "push"))}>
@@ -285,9 +326,14 @@ export function GitView(props: Props) {
             <button className="icon-btn" title={t("Geçmişi sekmede aç")} onClick={onShowHistory}><Icon name="openTab" /></button>
           </span>
         </div>
+        {graphOpen && fetchState.error && (
+          <div className="git-fetch-error" title={fetchState.error}>
+            ⚠ {t("Uzak depoya ulaşılamadı, yeni commit'ler görünmeyebilir")}
+          </div>
+        )}
         {graphOpen && (
           <div className="git-graph-body">
-            <GitHistory root={root} compact refreshKey={refreshKey} onOpenDiff={onOpenCommitDiff} />
+            <GitHistory root={root} compact upstream={status.upstream} refreshKey={status.refsKey} onOpenDiff={onOpenCommitDiff} />
           </div>
         )}
       </div>
