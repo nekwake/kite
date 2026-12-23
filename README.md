@@ -24,7 +24,7 @@
 - **Editor**: Monaco engine with split editor groups, preview tabs, quick open (`⌘P`), command palette (`⌘⇧P`), git gutter indicators and a Problems panel.
 - **Terminal**: native shell sessions, split panes, a terminal list, and desktop notifications when a long-running agent or command needs attention.
 - **Agent sessions**: project-based session history with one-click `--resume`, side-by-side layout, and drag-and-drop file references (`@file`).
-- **AI chat**: OpenRouter integration with free models, streaming answers and read-only project tools (read, list, search, git diff). API keys are stored in the system keychain.
+- **AI chat**: OpenRouter integration with free models, streaming answers and read-only project tools (read, list, search, git diff) that ask before they look at your code. API keys are stored in the system keychain.
 - **Git**: changes view, side-by-side diff, staging, commits, branch switching, history graph, fetch/pull/push and one-click GitHub publishing.
 - **Search and system**: `ripgrep`-powered search, file operations, accent themes, English and Turkish UI, and built-in auto-updates.
 

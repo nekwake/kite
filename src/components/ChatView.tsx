@@ -1,9 +1,13 @@
-import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, basename, git, relativeTo } from "../lib/api";
-import { ApiMessage, getKey, listModels, Model, setKey, streamChat, ToolCall } from "../lib/openrouter";
-import { ChatItem, DEFAULT_MODEL_KEY, getChat, updateChat, useChat } from "../lib/chatStore";
+import { api, basename, relativeTo } from "../lib/api";
+import { ApiMessage, getKey, listModels, Model, setKey, StreamResult, streamChat, ToolCall } from "../lib/openrouter";
+import { describeCall, isPrivate, MAX_FILE_CHARS, runTool } from "../lib/chatTools";
+import { Answer, ChatItem, DEFAULT_MODEL_KEY, getChat, updateChat, useChat } from "../lib/chatStore";
 import { DROP_ATTR, DROP_EVENT } from "../lib/drag";
+import { updateSettings, useSettings } from "../lib/settings";
 import { Icon } from "../lib/icons";
 import { t } from "../lib/i18n";
 import { KiteLoader } from "./KiteLogo";
@@ -15,17 +19,22 @@ type Props = {
   onOpenFile: (path: string) => void;
 };
 
-const MAX_FILE_CHARS = 40_000;
 const MAX_TOOL_ROUNDS = 8;
+
+/** 128000 is "128K", 1000000 is "1M" and 1048576 is "1.05M" */
+const tokens = (n: number) => (n < 999_500 ? `${Math.round(n / 1000)}K` : `${+(n / 1e6).toFixed(2)}M`);
 
 export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
   const chat = useChat(id);
   const [key, setKeyState] = useState<string | null | undefined>(undefined);
   const [models, setModels] = useState<Model[] | null>(null);
-  const [input, setInput] = useState("");
-  const [files, setFiles] = useState<string[]>([]);
+  const { draft: input, files } = chat;
+  const setInput = (draft: string) => updateChat(id, (c) => ({ ...c, draft }));
+  const setFiles = (fn: (files: string[]) => string[]) => updateChat(id, (c) => ({ ...c, files: fn(c.files) }));
   const listRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const { freeModelNote } = useSettings();
 
   useEffect(() => {
     getKey().then(setKeyState).catch(() => setKeyState(null));
@@ -52,33 +61,89 @@ export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
 
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
-  }, [chat.items]);
+  }, [chat.items, chat.asking]);
+
+  // The box is as tall as its text, up to the limit in the styles
+  const fitInput = () => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  };
+  useLayoutEffect(fitInput, [input, key]);
+  // Text wraps differently when the column gets another width
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    let width = el.clientWidth;
+    const seen = new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      fitInput();
+    });
+    seen.observe(el);
+    return () => seen.disconnect();
+  }, [key]);
 
   const model = models?.find((m) => m.id === chat.model);
 
   const send = async () => {
     const text = input.trim();
     if (!text || chat.busy || !key) return;
+    const secret = files.filter(isPrivate).map(basename).join(", ");
+    if (
+      secret &&
+      !(await ask(t("{files} şifre ya da anahtar içerebilir. Yine de modele gönderilsin mi?").replace("{files}", () => secret), {
+        title: "Kite",
+        kind: "warning",
+        okLabel: t("Gönder"),
+        cancelLabel: t("Vazgeç"),
+      }))
+    )
+      return;
+    if (getChat(id).busy) return;
     setInput("");
     const attached = files;
-    setFiles([]);
+    setFiles(() => []);
 
     // File contents go to the model, the chat shows just their names
     const parts = [text];
+    // Only names go along with a file, never where the project is on this computer
+    const label = (f: string) => (f.startsWith(root + "/") ? relativeTo(root, f) : basename(f));
     for (const f of attached) {
       try {
         const body = await api.readFile(f);
-        parts.push(`\n\nFile ${relativeTo(root, f)}:\n\`\`\`\n${body.slice(0, MAX_FILE_CHARS)}\n\`\`\``);
+        parts.push(`\n\nFile ${label(f)}:\n\`\`\`\n${body.slice(0, MAX_FILE_CHARS)}\n\`\`\``);
       } catch (e) {
-        parts.push(`\n\n(Could not read ${relativeTo(root, f)}: ${e})`);
+        parts.push(`\n\n(Could not read ${label(f)})`);
       }
     }
     const history: ApiMessage[] = chat.history.length
       ? [...chat.history]
-      : [{ role: "system", content: systemPrompt(root) }];
+      : [{ role: "system", content: SYSTEM_PROMPT }];
     history.push({ role: "user", content: parts.join("") });
-    updateChat(id, (c) => ({ ...c, items: [...c.items, { kind: "user", text, files: attached }], history }));
+    updateChat(id, (c) => ({ ...c, items: [...c.items, { kind: "user", text, files: attached }], history, shared: c.shared || attached.length > 0 }));
     run(history);
+  };
+
+  /** Asks before the model reads anything, unless this chat already has permission */
+  const allow = (call: ToolCall, signal: AbortSignal): Promise<Answer> => {
+    if (signal.aborted) return Promise.resolve("no");
+    const c = getChat(id);
+    if (c.allowed?.model === c.model && c.allowed.root === root) return Promise.resolve("chat");
+    const shown = Date.now();
+    return new Promise((resolve) => {
+      const answer = (a: Answer) => {
+        // The second half of a double click must not approve a card nobody has read
+        if (a !== "no" && Date.now() - shown < 500) return;
+        signal.removeEventListener("abort", stop);
+        updateChat(id, (c) => ({ ...c, asking: null, allowed: a === "chat" ? { model: c.model, root } : c.allowed }));
+        resolve(a);
+      };
+      const stop = () => answer("no");
+      signal.addEventListener("abort", stop);
+      updateChat(id, (c) => ({ ...c, asking: { what: describeCall(call), answer } }));
+    });
   };
 
   /** Streams replies, running tool calls until the model answers in text */
@@ -86,10 +151,11 @@ export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
     const abort = new AbortController();
     updateChat(id, (c) => ({ ...c, busy: true, abort }));
     let useTools = model?.tools ?? true;
+    let refused = false;
     try {
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
         updateChat(id, (c) => ({ ...c, items: [...c.items, { kind: "assistant", text: "", streaming: true }] }));
-        let result: { content: string; toolCalls: ToolCall[] };
+        let result: StreamResult;
         try {
           result = await streamChat({
             key: key!,
@@ -109,7 +175,7 @@ export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
           }
           throw e;
         }
-        setLastAssistant(result.content, false);
+        setLastAssistant(result.content, false, result.model);
         if (!result.toolCalls.length) {
           history.push({ role: "assistant", content: result.content });
           break;
@@ -121,8 +187,12 @@ export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
           tool_calls: result.toolCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } })),
         });
         for (const call of result.toolCalls) {
-          const { output, summary } = await runTool(call, root);
-          updateChat(id, (c) => ({ ...c, items: [...c.items, { kind: "tool", name: call.name, summary }] }));
+          // One "no" holds for the whole reply
+          refused ||= (await allow(call, abort.signal)) === "no";
+          const { output, summary } = refused
+            ? { output: "The user did not allow access to the project. Answer without it.", summary: `${describeCall(call)} · ${t("izin verilmedi")}` }
+            : await runTool(call, root);
+          updateChat(id, (c) => ({ ...c, items: [...c.items, { kind: "tool", name: call.name, summary }], shared: c.shared || !refused }));
           history.push({ role: "tool", tool_call_id: call.id, content: output });
         }
       }
@@ -137,13 +207,13 @@ export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
     }
   };
 
-  const setLastAssistant = (text: string | null, streaming: boolean) =>
+  const setLastAssistant = (text: string | null, streaming: boolean, model?: string) =>
     updateChat(id, (c) => {
       const items = [...c.items];
       const i = items.map((x) => x.kind).lastIndexOf("assistant");
       if (i >= 0) {
         const cur = items[i] as Extract<ChatItem, { kind: "assistant" }>;
-        items[i] = { kind: "assistant", text: text ?? cur.text, streaming };
+        items[i] = { kind: "assistant", text: text ?? cur.text, streaming, model: model ?? cur.model };
       }
       return { ...c, items };
     });
@@ -159,45 +229,57 @@ export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
   const dropEmptyAssistant = () =>
     updateChat(id, (c) => ({ ...c, items: c.items.filter((x) => !(x.kind === "assistant" && !x.text)) }));
 
+  const pickModel = async (next: string) => {
+    if (next === chat.model) return;
+    const name = models?.find((m) => m.id === next)?.name ?? next;
+    if (
+      chat.shared &&
+      !(await ask(t("Bu sohbette paylaştığın dosyalar {model} modeline de gönderilir. Geçilsin mi?").replace("{model}", () => name), {
+        title: "Kite",
+        kind: "warning",
+        okLabel: t("Geç"),
+        cancelLabel: t("Vazgeç"),
+      }))
+    )
+      return;
+    updateChat(id, (c) => ({ ...c, model: next, allowed: null }));
+    try {
+      localStorage.setItem(DEFAULT_MODEL_KEY, next);
+    } catch {}
+  };
+
   if (key === undefined) return <div className="chat-center"><KiteLoader size={22} /></div>;
   if (key === null) return <KeySetup onSaved={setKeyState} />;
 
   return (
     <div className="chat">
-      <div className="chat-top">
-        <ModelPicker
-          models={models}
-          value={chat.model}
-          onChange={(m) => {
-            updateChat(id, (c) => ({ ...c, model: m }));
-            try {
-              localStorage.setItem(DEFAULT_MODEL_KEY, m);
-            } catch {}
-          }}
-        />
-        {model && !model.tools && <span className="chat-note" title={t("Bu model araç kullanamıyor; dosyaları sürükleyip ekleyebilirsin")}>{t("araçsız")}</span>}
-        <button
-          className="icon-btn"
-          title={t("Sohbeti temizle")}
-          onClick={() => updateChat(id, (c) => ({ ...c, items: [], history: [] }))}
-          disabled={chat.busy}
-        >
-          <Icon name="trash" />
-        </button>
-      </div>
-
       <div className="chat-list" ref={listRef}>
         {chat.items.length === 0 && (
           <div className="chat-empty">
             <Icon name="sparkle" size={28} />
-            <p>{t("Projen hakkında soru sor. Model dosyaları okuyup arama yapabilir.")}</p>
-            <small>{t("Dosyaları ağaçtan buraya sürükleyerek ekleyebilirsin.")}</small>
+            <p>{t("Sohbete başla")}</p>
           </div>
         )}
         {chat.items.map((item, i) => (
-          <ChatRow key={i} item={item} root={root} onOpenFile={onOpenFile} />
+          <ChatRow key={i} item={item} root={root} models={models} asked={chat.model} onOpenFile={onOpenFile} />
         ))}
+        {chat.asking && (
+          <div className="chat-ask">
+            <b>{t("Model projene bakmak istiyor")}</b>
+            <code>{chat.asking.what}</code>
+            <small>
+              {t("İzin verirsen içerik internet üzerinden modeli sunan şirkete gider.")} {t(".env gibi şifre dosyaları izin versen de gönderilmez.")}
+            </small>
+            <div>
+              <button className="secondary-btn" onClick={() => chat.asking?.answer("no")}>{t("İzin verme")}</button>
+              <button className="secondary-btn" onClick={() => chat.asking?.answer("once")}>{t("Bir kez izin ver")}</button>
+              <button className="secondary-btn" onClick={() => chat.asking?.answer("chat")}>{t("Bu sohbette izin ver")}</button>
+            </div>
+          </div>
+        )}
       </div>
+
+      {model?.free !== false && freeModelNote && <FreeWarning onClose={() => updateSettings({ freeModelNote: false })} />}
 
       <div className="chat-composer" ref={composerRef} {...{ [DROP_ATTR]: "" }}>
         {files.length > 0 && (
@@ -211,8 +293,9 @@ export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
           </div>
         )}
         <textarea
+          ref={inputRef}
           className="chat-input"
-          placeholder={t("Mesaj yaz… (↵ gönder, ⇧↵ yeni satır)")}
+          placeholder={t("Mesaj yaz…")}
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
@@ -221,7 +304,7 @@ export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
               send();
             }
           }}
-          rows={Math.min(8, Math.max(2, input.split("\n").length))}
+          rows={1}
           spellCheck={false}
         />
         <div className="chat-actions">
@@ -233,11 +316,23 @@ export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
           >
             <Icon name="filePlus" />
           </button>
-          <span className="chat-model-name">{model?.name ?? chat.model}</span>
+          <ModelPicker models={models} value={chat.model} disabled={chat.busy} onChange={pickModel} />
+          {model && !model.tools && <span className="chat-note" title={t("Bu model araç kullanamıyor; dosyaları sürükleyip ekleyebilirsin")}>{t("araçsız")}</span>}
+          <span className="chat-spacer" />
+          {chat.items.length > 0 && (
+            <button
+              className="icon-btn"
+              title={t("Sohbeti temizle")}
+              onClick={() => updateChat(id, (c) => ({ ...c, items: [], history: [], allowed: null, shared: false }))}
+              disabled={chat.busy}
+            >
+              <Icon name="trash" />
+            </button>
+          )}
           {chat.busy ? (
             <button className="secondary-btn" onClick={() => chat.abort?.abort()}>{t("Durdur")}</button>
           ) : (
-            <button className="primary-btn" disabled={!input.trim()} onClick={send}>{t("Gönder")}</button>
+            <button className="primary-btn" disabled={!input.trim()} title={t("↵ gönderir, ⇧↵ yeni satır açar")} onClick={send}>{t("Gönder")}</button>
           )}
         </div>
       </div>
@@ -245,54 +340,27 @@ export function ChatView({ id, root, activeFile, onOpenFile }: Props) {
   );
 }
 
-function systemPrompt(root: string) {
-  return [
-    "You are a coding assistant inside Kite, a lightweight code editor.",
-    `The user's project is at ${root}. Use the tools to read files, list files, search and see git changes before answering questions about the code.`,
-    "Paths you pass to tools are relative to the project root. Be concise. Use Markdown with fenced code blocks. Reply in the language the user writes in.",
-  ].join(" ");
+/** Says nothing about the user, the project or where it is */
+const SYSTEM_PROMPT = [
+  "You are a coding assistant inside Kite, a lightweight code editor.",
+  "The user has a project open. Tools can read and list its files, search it and show git changes, but the user is asked for permission each time: use them only when the question needs the project, never for greetings or general questions.",
+  "Paths you pass to tools are relative to the project root. Be concise. Use Markdown with fenced code blocks. Reply in the language the user writes in.",
+].join(" ");
+
+/** Shown with free models until it is closed once */
+function FreeWarning({ onClose }: { onClose?: () => void }) {
+  return (
+    <div className="chat-warning">
+      <Icon name="info" size={14} />
+      <span>{t("Ücretsiz modelleri sunan şirketler yazdıklarını saklayabilir ve eğitimde kullanabilir.")}</span>
+      {onClose && <button className="icon-btn" title={t("Kapat")} onClick={onClose}><Icon name="close" size={13} /></button>}
+    </div>
+  );
 }
 
-async function runTool(call: ToolCall, root: string): Promise<{ output: string; summary: string }> {
-  let args: any = {};
-  try {
-    args = JSON.parse(call.arguments || "{}");
-  } catch {}
-  const abs = (p: string) => (p?.startsWith("/") ? p : `${root}/${String(p ?? "").replace(/^\.\//, "")}`);
-  try {
-    switch (call.name) {
-      case "read_file": {
-        const body = await api.readFile(abs(args.path));
-        return { output: body.slice(0, MAX_FILE_CHARS), summary: `${args.path} ${t("okundu")}` };
-      }
-      case "list_files": {
-        const all = await api.listFiles(root);
-        const f = String(args.filter ?? "").toLowerCase();
-        const hits = all.filter((x) => x.toLowerCase().includes(f));
-        return { output: hits.slice(0, 500).join("\n") || "(no files)", summary: `${hits.length} ${t("dosya listelendi")}` };
-      }
-      case "search": {
-        const r = await api.search(root, String(args.query ?? ""), { caseSensitive: false, regex: false, wholeWord: false });
-        const lines = r.files.flatMap((f) => f.matches.map((m) => `${f.relative}:${m.line}: ${m.text.trim()}`));
-        return { output: lines.slice(0, 200).join("\n") || "(no matches)", summary: `"${args.query}" ${t("arandı")}, ${lines.length} ${t("sonuç")}` };
-      }
-      case "git_diff": {
-        const s = await git.status(root);
-        const parts = [`branch: ${s.branch}`, ...s.changes.map((c) => `${c.status} ${c.rel}${c.staged ? " (staged)" : ""}`)];
-        for (const c of s.changes.slice(0, 15)) {
-          const v = await git.fileVersions(root, c.path, c.staged).catch(() => null);
-          if (v) parts.push(`\n--- ${c.rel} (before)\n${v.original.slice(0, 4000)}\n+++ ${c.rel} (after)\n${v.modified.slice(0, 4000)}`);
-        }
-        return { output: parts.join("\n"), summary: `${t("git değişiklikleri okundu")} (${s.changes.length})` };
-      }
-    }
-    return { output: `Unknown tool ${call.name}`, summary: call.name };
-  } catch (e) {
-    return { output: `Error: ${e}`, summary: `${call.name}: ${t("hata")}` };
-  }
-}
+type RowProps = { item: ChatItem; root: string; models: Model[] | null; asked: string; onOpenFile: (p: string) => void };
 
-function ChatRow({ item, root, onOpenFile }: { item: ChatItem; root: string; onOpenFile: (p: string) => void }) {
+function ChatRow({ item, root, models, asked, onOpenFile }: RowProps) {
   if (item.kind === "user") {
     return (
       <div className="chat-msg user">
@@ -319,6 +387,9 @@ function ChatRow({ item, root, onOpenFile }: { item: ChatItem; root: string; onO
   return (
     <div className="chat-msg assistant">
       {item.text ? <Markdown text={item.text} /> : item.streaming && <KiteLoader size={18} />}
+      {item.text && item.model && item.model !== asked && (
+        <small className="chat-answered">{t("Yanıtlayan")}: {models?.find((m) => m.id === item.model)?.name ?? item.model}</small>
+      )}
     </div>
   );
 }
@@ -405,6 +476,7 @@ function KeySetup({ onSaved }: { onSaved: (k: string) => void }) {
         <Icon name="sparkle" size={28} />
         <h3>OpenRouter</h3>
         <p>{t("Ücretsiz modelleri kullanmak için bir OpenRouter API anahtarı gerekiyor. Anahtar macOS Anahtar Zinciri'nde saklanır.")}</p>
+        <FreeWarning />
         <button className="link-btn" onClick={() => openUrl("https://openrouter.ai/keys")}>openrouter.ai/keys ↗</button>
         <input
           className="search-input"
@@ -431,8 +503,32 @@ function KeySetup({ onSaved }: { onSaved: (k: string) => void }) {
   );
 }
 
-function ModelPicker({ models, value, onChange }: { models: Model[] | null; value: string; onChange: (id: string) => void }) {
-  const [open, setOpen] = useState(false);
+function ModelPicker({ models, value, disabled, onChange }: { models: Model[] | null; value: string; disabled: boolean; onChange: (id: string) => void }) {
+  // Where the menu stands: it opens upwards from the message box, over anything above the chat
+  const [at, setAt] = useState<React.CSSProperties | null>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const close = () => setAt(null);
+  const open = () => {
+    const box = buttonRef.current!.closest(".chat-composer")!.getBoundingClientRect();
+    setAt({ left: box.left, bottom: window.innerHeight - box.top + 4, width: Math.min(360, box.width), maxHeight: Math.min(400, box.top - 12) });
+  };
+  useEffect(() => {
+    if (disabled) close();
+  }, [disabled]);
+  useEffect(() => {
+    if (!at) return;
+    const outside = (e: PointerEvent) => {
+      const el = e.target as Node;
+      if (!menuRef.current?.contains(el) && !buttonRef.current?.contains(el)) close();
+    };
+    window.addEventListener("pointerdown", outside, true);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("pointerdown", outside, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [at]);
   const [q, setQ] = useState("");
   const [freeOnly, setFreeOnly] = useState(true);
   const current = models?.find((m) => m.id === value);
@@ -441,13 +537,13 @@ function ModelPicker({ models, value, onChange }: { models: Model[] | null; valu
     .slice(0, 200);
   return (
     <div className="model-picker">
-      <button className="model-btn" onClick={() => setOpen(!open)}>
+      <button ref={buttonRef} className="model-btn" disabled={disabled} onClick={at ? close : open}>
         <span>{current?.name ?? (value || t("Model seç"))}</span>
         {current?.free && <span className="badge-free">{t("ücretsiz")}</span>}
         <Icon name="chevronDown" size={13} />
       </button>
-      {open && (
-        <div className="model-menu" onMouseLeave={() => setOpen(false)}>
+      {at && !disabled && createPortal(
+        <div ref={menuRef} className="model-menu" style={at} onKeyDown={(e) => e.key === "Escape" && close()}>
           <input autoFocus className="search-input" placeholder={t("Model ara")} value={q} onChange={(e) => setQ(e.target.value)} />
           <label className="model-free">
             <input type="checkbox" checked={freeOnly} onChange={(e) => setFreeOnly(e.target.checked)} /> {t("Sadece ücretsiz")}
@@ -460,19 +556,20 @@ function ModelPicker({ models, value, onChange }: { models: Model[] | null; valu
                 className={`model-item ${m.id === value ? "on" : ""}`}
                 onClick={() => {
                   onChange(m.id);
-                  setOpen(false);
+                  close();
                 }}
                 title={m.id}
               >
                 <span className="model-name">{m.name}</span>
                 <span className="model-meta">
                   {m.tools && <span title={t("Araç kullanabilir")}>⚒</span>}
-                  {m.context ? `${Math.round(m.context / 1000)}k` : ""}
+                  {m.context ? tokens(m.context) : ""}
                 </span>
               </button>
             ))}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

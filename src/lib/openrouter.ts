@@ -72,7 +72,8 @@ export const TOOLS = [
   },
 ] as const;
 
-type StreamResult = { content: string; toolCalls: ToolCall[] };
+/** `model` is the one that answered: a router picks a different one each time */
+export type StreamResult = { content: string; toolCalls: ToolCall[]; model: string };
 
 /** Streams one completion; text arrives through onText as it is generated */
 export async function streamChat(opts: {
@@ -110,6 +111,7 @@ export async function streamChat(opts: {
   const decoder = new TextDecoder();
   let buffer = "";
   let content = "";
+  let model = opts.model;
   const calls: ToolCall[] = [];
 
   for (;;) {
@@ -129,6 +131,7 @@ export async function streamChat(opts: {
         continue;
       }
       if (chunk.error) throw new Error(chunk.error.message ?? "OpenRouter hatası");
+      if (chunk.model) model = chunk.model;
       const delta = chunk.choices?.[0]?.delta;
       if (!delta) continue;
       if (delta.content) {
@@ -144,5 +147,5 @@ export async function streamChat(opts: {
       }
     }
   }
-  return { content, toolCalls: calls.filter(Boolean) };
+  return { content, toolCalls: calls.filter(Boolean), model };
 }

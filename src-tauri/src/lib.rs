@@ -49,6 +49,7 @@ pub fn run() {
             fs::initial_dir,
             fs::read_dir,
             fs::read_file,
+            fs::read_project_file,
             fs::write_file,
             fs::read_file_base64,
             fs::create_file,

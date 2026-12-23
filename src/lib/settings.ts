@@ -38,6 +38,10 @@ export type Settings = {
   /** Bottom panel spans the whole width, or only the left editor group */
   panelFullWidth: boolean;
   formatOnSave: boolean;
+  /** Ask before a drag in the file tree moves something */
+  confirmMove: boolean;
+  /** Tell that free models may keep what is written, until the note is closed */
+  freeModelNote: boolean;
   /** Fetch the remotes in the background every few minutes */
   autoFetch: boolean;
   /** Keep collecting notifications but show no desktop banners */
@@ -75,6 +79,8 @@ export const DEFAULT_SETTINGS: Settings = {
   notifyOnlyUnfocused: true,
   panelFullWidth: false,
   formatOnSave: false,
+  confirmMove: true,
+  freeModelNote: true,
   autoFetch: true,
   doNotDisturb: false,
 };

@@ -247,6 +247,9 @@ export function Settings(props: Props) {
       <Row label={t("Otomatik kaydet")} hint="Yazmayı bıraktıktan 1 saniye sonra kaydeder">
         <Toggle value={s.autoSave} onChange={(v) => updateSettings({ autoSave: v })} />
       </Row>
+      <Row label="Dosya taşırken sor" hint="Soldaki ağaçta sürükleyip bıraktığında">
+        <Toggle value={s.confirmMove} onChange={(v) => updateSettings({ confirmMove: v })} />
+      </Row>
       <Row label={t("Uzak depoyu otomatik denetle")} hint="Başkalarının commit'leri 3 dakikada bir ve pencereye dönünce getirilir (git fetch); dosyaların değişmez">
         <Toggle value={s.autoFetch} onChange={(v) => updateSettings({ autoFetch: v })} />
       </Row>

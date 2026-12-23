@@ -20,6 +20,8 @@ export type Reveal = { path: string; line: number; start: number; end: number; n
 
 type Props = {
   group: TabGroup;
+  /** The keyboard belongs to this group; `focused` only says whether to mark it */
+  current: boolean;
   tabs: Tab[];
   activeId: string | null;
   focused: boolean;
@@ -29,8 +31,7 @@ type Props = {
   onChange: (path: string, content: string) => void;
   onCursor: (line: number, col: number) => void;
   onDragTab: (e: React.PointerEvent, tab: Tab) => void;
-  onNewFile: () => void;
-  onNewClaude: () => void;
+  onNew: (kind: Tab["kind"], group: TabGroup) => void;
   onTerminalExit: (id: string) => void;
   reveal: Reveal | null;
   renderHistory: () => ReactNode;
@@ -176,11 +177,10 @@ export function EditorArea(props: Props) {
             </button>
           </div>
         ))}
-        {/* Beside a Claude session, + opens another one */}
         <button
           className="tab-new"
-          onClick={active.kind === "terminal" ? props.onNewClaude : props.onNewFile}
-          title={tr(active.kind === "terminal" ? "Yeni Claude oturumu (⌘L)" : "Yeni dosya (⌘N)")}
+          onClick={() => props.onNew(active.kind, group)}
+          title={tr(active.kind === "terminal" ? "Yeni Claude oturumu" : active.kind === "chat" ? "Yeni sohbet" : "Yeni dosya")}
         ><Icon name="plus" size={17} /></button>
       </div>
       {activeFile && (
@@ -249,7 +249,7 @@ export function EditorArea(props: Props) {
           (t) =>
             t.kind === "terminal" && (
               <div key={t.id} className="center-terminal" data-tab-id={t.id} style={{ display: t.id === activeId ? "block" : "none" }}>
-                <TerminalSlot id={t.id} cwd={t.cwd} command={t.command} active={t.id === activeId} onExit={props.onTerminalExit} />
+                <TerminalSlot id={t.id} cwd={t.cwd} command={t.command} active={t.id === activeId} focused={props.current} onExit={props.onTerminalExit} />
               </div>
             ),
         )}

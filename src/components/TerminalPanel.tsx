@@ -203,11 +203,13 @@ function TerminalView(props: { tab: Omit<Pane, "id">; active: boolean; focused: 
 }
 
 /** Shows an editor-area terminal; the session itself survives moves between groups */
-export function TerminalSlot(props: { id: string; cwd: string; command?: string; active: boolean; onExit: (id: string) => void }) {
+export function TerminalSlot(props: { id: string; cwd: string; command?: string; active: boolean; focused: boolean; onExit: (id: string) => void }) {
   const { id, cwd, command, active } = props;
   const hostRef = useRef<HTMLDivElement>(null);
   const onExitRef = useRef(props.onExit);
   onExitRef.current = props.onExit;
+  const focusedRef = useRef(props.focused);
+  focusedRef.current = props.focused;
   const session = () => ensureTerminal(id, { cwd, command, onExit: () => onExitRef.current(id) });
 
   useLayoutEffect(() => {
@@ -221,7 +223,8 @@ export function TerminalSlot(props: { id: string; cwd: string; command?: string;
     const s = session();
     requestAnimationFrame(() => {
       s.refit();
-      s.focus();
+      // A session that only shows because another tab left must not take the cursor
+      if (focusedRef.current) s.focus();
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, id]);

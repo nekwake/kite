@@ -51,6 +51,26 @@ pub async fn read_file(path: String) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "Dosya UTF-8 değil".into())
 }
 
+#[derive(Serialize)]
+pub struct ProjectFile {
+    /// Where the file really is, relative to the project, with links followed
+    relative: String,
+    contents: String,
+}
+
+/// Reads a file for a chat model: only from inside the project, links and `..` included
+#[tauri::command]
+pub async fn read_project_file(root: String, path: String) -> Result<ProjectFile, String> {
+    // The system's own message could name folders outside the project
+    let missing = |_| "Dosya bulunamadı".to_string();
+    let root = crate::platform::canonicalize(root).map_err(missing)?;
+    let file = crate::platform::canonicalize(root.join(path)).map_err(missing)?;
+    let relative = file.strip_prefix(&root).map_err(|_| "Dosya projenin dışında")?;
+    let relative = crate::platform::path_str(relative);
+    let contents = read_file(crate::platform::path_str(&file)).await?;
+    Ok(ProjectFile { relative, contents })
+}
+
 #[tauri::command]
 pub async fn write_file(path: String, contents: String) -> Result<(), String> {
     std::fs::write(&path, contents).map_err(|e| e.to_string())
@@ -116,4 +136,35 @@ pub async fn read_file_base64(path: String) -> Result<String, String> {
     }
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_reads_stay_inside_the_project() {
+        let base = std::env::temp_dir().join(format!("kite-fs-{}", std::process::id()));
+        let root = base.join("proje");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("proje-2")).unwrap();
+        std::fs::write(root.join("src/a.txt"), "icerik").unwrap();
+        std::fs::write(root.join(".env"), "x").unwrap();
+        std::fs::write(base.join("disari.txt"), "gizli").unwrap();
+        std::fs::write(base.join("proje-2/b.txt"), "gizli").unwrap();
+        std::os::unix::fs::symlink(base.join("disari.txt"), root.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join(".env"), root.join("masum.txt")).unwrap();
+
+        let read = |p: &str| {
+            tauri::async_runtime::block_on(read_project_file(root.to_string_lossy().into_owned(), p.to_string()))
+        };
+        assert_eq!(read("src/a.txt").ok().unwrap().contents, "icerik");
+        assert_eq!(read("./src/../src/a.txt").ok().unwrap().relative, "src/a.txt");
+        assert_eq!(read(&root.join("src/a.txt").to_string_lossy()).ok().unwrap().relative, "src/a.txt");
+        assert_eq!(read("masum.txt").ok().unwrap().relative, ".env");
+        for outside in ["../disari.txt", "../proje-2/b.txt", "link.txt", "/etc/hosts", "yok.txt"] {
+            assert!(read(outside).is_err(), "{outside}");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

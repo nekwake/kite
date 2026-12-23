@@ -2,11 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import { Chevron, Icon } from "../lib/icons";
 import { listenHere } from "../lib/events";
-import { ask } from "@tauri-apps/plugin-dialog";
+import { ask, message } from "@tauri-apps/plugin-dialog";
 import { api, basename, dirname, Entry, relativeTo } from "../lib/api";
 import { DIR_ATTR, startPathDrag, TabTargets } from "../lib/drag";
 import { FileIcon } from "../lib/fileIcons";
 import { hasMod, revealLabel } from "../lib/platform";
+import { getSettings, updateSettings } from "../lib/settings";
 import { MenuItem } from "./ContextMenu";
 
 type Props = {
@@ -146,11 +147,16 @@ export function FileTree(props: Props) {
     const from = entry.path;
     const to = `${bare(dir)}/${entry.name}`;
     // An accidental drag shouldn't move files around, and Kite has no undo for it
-    const ok = await ask(
-      t('"{name}", "{folder}" klasörüne taşınsın mı?').replace("{name}", () => entry.name).replace("{folder}", () => basename(dir)),
-      { title: "Kite", okLabel: t("Taşı"), cancelLabel: t("Vazgeç") },
-    );
-    if (!ok) return;
+    if (getSettings().confirmMove) {
+      const names: Record<string, string> = { name: entry.name, from: basename(dirname(from)), to: basename(dir) };
+      const [yes, always] = [t("Taşı"), t("Taşı, bir daha sorma")];
+      const answer = await message(
+        t('"{name}", "{from}" klasöründen "{to}" klasörüne taşınacak.').replace(/\{(\w+)\}/g, (_, k) => names[k]),
+        { title: "Kite", buttons: { yes, no: always, cancel: t("Vazgeç") } },
+      );
+      if (answer !== yes && answer !== always) return;
+      if (answer === always) updateSettings({ confirmMove: false });
+    }
     try {
       await api.renamePath(from, to);
     } catch (err) {

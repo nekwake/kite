@@ -13,6 +13,8 @@ export const api = {
   initialDir: () => invoke<string | null>("initial_dir"),
   readDir: (path: string) => invoke<Entry[]>("read_dir", { path }),
   readFile: (path: string) => invoke<string>("read_file", { path }),
+  /** For chat models: refuses anything outside `root` */
+  readProjectFile: (root: string, path: string) => invoke<{ relative: string; contents: string }>("read_project_file", { root, path }),
   readFileBase64: (path: string) => invoke<string>("read_file_base64", { path }),
   writeFile: (path: string, contents: string) =>
     invoke<void>("write_file", { path, contents }),

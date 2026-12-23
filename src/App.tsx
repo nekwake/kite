@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "./lib/i18n";
 import * as monaco from "monaco-editor";
 import { ask, open, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -27,7 +27,7 @@ import { Settings } from "./components/Settings";
 import { Welcome } from "./components/Welcome";
 import { ChatView } from "./components/ChatView";
 import { isImagePath } from "./components/ImageView";
-import { dropChat } from "./lib/chatStore";
+import { pruneChats } from "./lib/chatStore";
 import { PanelView, TerminalPanel, TermTab } from "./components/TerminalPanel";
 import { Problem, useProblems } from "./lib/problems";
 import { useAppVersion, useUpdate } from "./lib/updater";
@@ -39,6 +39,8 @@ import { ActivityBar, Resizer, StatusBar, TitleBar, View } from "./components/Ch
 import { ClaudeSessions } from "./components/ClaudeSessions";
 
 const RIGHT_W_KEY = "kite.rightWidth";
+const LOW_SHARE_KEY = "kite.rightSplit";
+const NO_TABS: Record<TabGroup, string | null> = { main: null, right: null, low: null };
 /** The right column never squeezes the left side below this */
 const MIN_LEFT = 320;
 const MIN_RIGHT = 280;
@@ -64,19 +66,32 @@ function storedRoot(): string | null {
   }
 }
 
+const rectOf = ({ left, top, width, height }: TabZone["rect"]) => ({ left, top, width, height });
+
+/** What the bottom half of a column will cover once it is split */
+const lowerHalf = ({ left, top, width, height }: TabZone["rect"], share: number) => {
+  const h = (height - 6) * share;
+  return { left, top: top + height - h, width, height: h };
+};
+
 export default function App() {
   const [root, setRoot] = useState<string | null>(null);
   const [tabs, setTabs] = useState<Tab[]>([]);
   // Each editor group has its own active tab; the focused group drives everything else
-  const [activeMain, setActiveMain] = useState<string | null>(null);
-  const [activeRight, setActiveRight] = useState<string | null>(null);
+  const [active, setActive] = useState(NO_TABS);
   const [focusedGroup, setFocusedGroup] = useState<TabGroup>("main");
   const [rightW, setRightW] = useState(() => Number(localStorage.getItem(RIGHT_W_KEY)) || 560);
   const mainRef = useRef<HTMLDivElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     localStorage.setItem(RIGHT_W_KEY, String(rightW));
   }, [rightW]);
-  const activeId = focusedGroup === "right" && activeRight ? activeRight : activeMain;
+  // How much of a split right column its bottom half takes
+  const [lowShare, setLowShare] = useState(() => Number(localStorage.getItem(LOW_SHARE_KEY)) || 0.5);
+  useEffect(() => {
+    localStorage.setItem(LOW_SHARE_KEY, String(lowShare));
+  }, [lowShare]);
+  const activeId = active[focusedGroup] ?? active.main;
   const [cursor, setCursor] = useState<[number, number]>([1, 1]);
   const [error, setError] = useState<string | null>(null);
   const [reveal, setReveal] = useState<Reveal | null>(null);
@@ -182,8 +197,7 @@ export default function App() {
     const dir = toSlash(raw);
     monaco.editor.getModels().forEach((m) => m.dispose());
     setTabs([]);
-    setActiveMain(null);
-    setActiveRight(null);
+    setActive(NO_TABS);
     setFocusedGroup("main");
     setTerms([]);
     setActiveTerm(null);
@@ -224,7 +238,16 @@ export default function App() {
   const activeTab = tabs.find((t) => t.id === activeId);
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
-  const hasRight = tabs.some((t) => groupOf(t) === "right");
+  const hasRight = tabs.some((t) => groupOf(t) !== "main");
+  const hasLow = tabs.some((t) => groupOf(t) === "low");
+
+  // When the top half of the right column empties, the bottom half becomes the column
+  useLayoutEffect(() => {
+    if (!hasLow || tabs.some((t) => groupOf(t) === "right")) return;
+    setTabs((ts) => ts.map((t) => (groupOf(t) === "low" ? { ...t, group: "right" } : t)));
+    setActive((a) => ({ ...a, right: a.low, low: null }));
+    setFocusedGroup((g) => (g === "low" ? "right" : g));
+  }, [tabs, hasLow]);
   const [rightHidden, setRightHidden] = useState(false);
   const showRight = hasRight && !rightHidden;
 
@@ -232,30 +255,35 @@ export default function App() {
   const setActiveId = (id: string | null, group?: TabGroup) => {
     const tab = id ? tabsRef.current.find((t) => t.id === id) : undefined;
     const g = group ?? (tab ? groupOf(tab) : "main");
-    if (g === "right") setActiveRight(id);
-    else setActiveMain(id);
+    setActive((a) => ({ ...a, [g]: id }));
     if (!id) return;
     setFocusedGroup(g);
     // Never open something where it can't be seen
-    if (g === "right") setRightHidden(false);
+    if (g !== "main") setRightHidden(false);
     if (g === "main" || getSettings().panelFullWidth) setPanelMax(false);
     // Picking the session that is already showing should put the cursor in it too
     if (tab?.kind === "terminal") requestAnimationFrame(() => focusTerminal(id));
   };
 
-  /** After tabs were removed, point each group at a tab it still has */
-  const fixActive = (rest: Tab[]) => {
-    const pick = (g: TabGroup, cur: string | null) =>
-      cur && rest.some((t) => t.id === cur) ? cur : rest.filter((t) => groupOf(t) === g).pop()?.id ?? null;
-    setActiveMain(pick("main", activeMain));
-    const r = pick("right", activeRight);
-    setActiveRight(r);
-    if (!r) setFocusedGroup("main");
+  /** The group to focus once `rest` is what is open: an emptied half hands over to the other one */
+  const focusAfter = (g: TabGroup, rest: Tab[]): TabGroup => {
+    if (g === "main" || rest.some((t) => groupOf(t) === g)) return g;
+    const other = g === "right" ? "low" : "right";
+    return rest.some((t) => groupOf(t) === other) ? other : "main";
   };
 
-  // Close editor-area terminals whose tab is gone
+  /** After tabs were removed, point each group at a tab it still has */
+  const fixActive = (rest: Tab[]) => {
+    const pick = (g: TabGroup) =>
+      rest.some((t) => t.id === active[g]) ? active[g] : rest.filter((t) => groupOf(t) === g).pop()?.id ?? null;
+    setActive({ main: pick("main"), right: pick("right"), low: pick("low") });
+    setFocusedGroup((g) => focusAfter(g, rest));
+  };
+
+  // Close editor-area terminals and chats whose tab is gone
   useEffect(() => {
     pruneTerminals(new Set(tabs.filter((t) => t.kind === "terminal").map((t) => t.id)));
+    pruneChats(new Set(tabs.filter((t) => t.kind === "chat").map((t) => t.id)));
   }, [tabs]);
 
   const moveTab = (id: string, group: TabGroup, beforeId?: string) => {
@@ -269,15 +297,15 @@ export default function App() {
     const from = groupOf(tab);
     if (from !== group) {
       const left = rest.filter((t) => groupOf(t) === from);
-      const cur = from === "right" ? activeRight : activeMain;
-      if (cur === id) (from === "right" ? setActiveRight : setActiveMain)(left[left.length - 1]?.id ?? null);
+      setActive((a) => (a[from] === id ? { ...a, [from]: left[left.length - 1]?.id ?? null } : a));
     }
     setActiveId(id, group);
   };
 
   /**
-   * Where a dragged tab, or a file from the tree (`from` is null), would land. The right side has two answers: near the top it only
-   * takes the editor's height and leaves the bottom panel alone, lower down it is a full column.
+   * Where a dragged tab, or a file from the tree (`from` is null), would land. The right side has three answers: near the top it
+   * only takes the editor's height and leaves the bottom panel alone, lower down it is a full column, and the lowest part of a
+   * column that is already there splits it in two.
    */
   const tabZoneAt = (from: TabGroup | null, place: (group: TabGroup) => void, x: number, y: number): TabZone | null => {
     const main = mainRef.current?.getBoundingClientRect();
@@ -290,29 +318,46 @@ export default function App() {
     const panelTop = panel ? panel.top - 6 : main.bottom;
     const column = box(".right-group");
     const width = column?.width ?? clamp(rightW, MIN_RIGHT, Math.max(MIN_RIGHT, main.width - MIN_LEFT));
-    const fromRight = from === "right";
+    const inColumn = tabsRef.current.filter((o) => groupOf(o) !== "main");
+    // The column, or a half of it, goes away with its last tab
+    const alone = !!from && from !== "main" && inColumn.filter((o) => groupOf(o) === from).length === 1;
     // Files mostly open in the center, so a new column takes a narrower edge for them
     const edge = Math.min(width, main.width * (from ? 0.4 : 0.2));
     const outline = (left: number, w: number, bottom: number) => ({ left, top: main.top, width: w, height: bottom - main.top });
 
     if (x >= (column?.left ?? main.right - edge)) {
-      const top = !!panel && !panelMax && y < main.top + main.height * 0.35;
-      if (fromRight && (!panel || panelMax || top === settings.panelFullWidth)) return null;
+      const resizable = !!panel && !panelMax;
+      const low = box(".right-low");
+      // A short column grows from its middle, or from the divider when it is split; its top and bottom keep the height
+      const grows = !!column && (y > panelTop || Math.abs(y - (low?.top ?? column.top + column.height / 2)) < column.height * (low ? 0.1 : 0.15));
+      const top = y < main.top + main.height * (column ? 0.25 : 0.35);
+      // Whether the column leaves the bottom panel its full width
+      const short = resizable && (column && settings.panelFullWidth ? !grows : top);
+      const newHeight = resizable && short !== settings.panelFullWidth;
+      if (column && !newHeight && y <= column.bottom) {
+        const at = low ? low.top : column.top + column.height * 0.65;
+        const target: TabGroup = y >= at ? "low" : "right";
+        if (low || target === "low") {
+          if (target === from || (alone && !low)) return null;
+          // Emptying one half gives the other one the whole column
+          const box = alone ? column : target === "right" ? { ...rectOf(column), height: low!.top - 6 - column.top } : (low ?? lowerHalf(column, lowShare));
+          return { key: target, rect: rectOf(box), drop: () => place(target) };
+        }
+      }
+      if (from && from !== "main" && !newHeight) return null;
       return {
-        key: top ? "right-top" : "right",
-        rect: outline(main.right - width, width, top ? panelTop : main.bottom),
+        key: short ? "right-top" : "right-full",
+        rect: outline(main.right - width, width, short ? panelTop : main.bottom),
         drop: () => {
-          if (panel && !panelMax) updateSettings({ panelFullWidth: top });
-          if (!fromRight) place("right");
+          if (resizable) updateSettings({ panelFullWidth: short });
+          if (!from || from === "main") place("right");
         },
       };
     }
     if (from === "main" || y > panelTop) return null;
-    // The column goes away with its last tab
-    const alone = fromRight && tabsRef.current.filter((o) => groupOf(o) === "right").length === 1;
     return {
       key: "main",
-      rect: outline(main.left, (alone || !column ? main.right : column.left - 6) - main.left, panelTop),
+      rect: outline(main.left, (!column || (alone && inColumn.length === 1) ? main.right : column.left - 6) - main.left, panelTop),
       drop: () => place("main"),
     };
   };
@@ -332,9 +377,9 @@ export default function App() {
   };
 
   const untitledSeq = useRef(1);
-  const newFile = () => {
+  const newFile = (group: TabGroup = "main") => {
     const path = `/__untitled__/Adsız-${untitledSeq.current++}`;
-    addOrFocusTab({ kind: "file", id: path, path, content: "", saved: "", untitled: true });
+    addOrFocusTab({ kind: "file", id: path, path, content: "", saved: "", untitled: true, group });
   };
   const activeFile = activeTab?.kind === "file" ? activeTab : null;
 
@@ -422,8 +467,11 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId]);
 
+  /** New tabs for the right column go to the half that is in use */
+  const columnGroup = (): TabGroup => (focusedGroup === "low" ? "low" : "right");
+
   // By default Claude sessions open in the right column, beside the code they change
-  const openClaude = (session?: ClaudeSession) => {
+  const openClaude = (session?: ClaudeSession, group?: TabGroup) => {
     if (!root) return;
     const existing = session && tabs.find((t) => t.kind === "terminal" && t.sessionId === session.id);
     if (existing) {
@@ -437,7 +485,7 @@ export default function App() {
       cwd: session?.cwd ?? root,
       command: claudeCommand(session?.id),
       sessionId: session?.id,
-      group: getSettings().claudePlace,
+      group: group ?? (getSettings().claudePlace === "main" ? "main" : columnGroup()),
     });
   };
 
@@ -453,11 +501,10 @@ export default function App() {
 
   // OpenRouter chats open beside the code, in the right group
   const chatSeq = useRef(1);
-  const openChat = () => {
+  const openChat = (group: TabGroup = columnGroup()) => {
     const id = `chat:${chatSeq.current++}`;
-    setTabs((ts) => [...ts, { kind: "chat", id, title: "OpenRouter", group: "right" }]);
-    setActiveRight(id);
-    setFocusedGroup("right");
+    setTabs((ts) => [...ts, { kind: "chat", id, title: "OpenRouter", group }]);
+    setActiveId(id, group);
   };
 
   const showHistory = () => addOrFocusTab({ kind: "history", id: HISTORY_TAB_ID });
@@ -492,10 +539,11 @@ export default function App() {
       const np = moved(id.slice("image:".length));
       return np && `image:${np}`;
     };
-    const nm = movedId(activeMain);
-    if (nm) setActiveMain(nm);
-    const nr = movedId(activeRight);
-    if (nr) setActiveRight(nr);
+    setActive((a) => ({
+      main: movedId(a.main) ?? a.main,
+      right: movedId(a.right) ?? a.right,
+      low: movedId(a.low) ?? a.low,
+    }));
     setRecent((r) => r.map((p) => moved(p) ?? p));
   };
 
@@ -515,7 +563,7 @@ export default function App() {
     const claudeTabs = tabs.filter((t) => t.kind === "terminal" && t.command?.startsWith("claude"));
     const tab =
       claudeTabs.find((t) => t.id === activeId) ??
-      claudeTabs.find((t) => t.id === activeRight || t.id === activeMain) ??
+      claudeTabs.find((t) => Object.values(active).includes(t.id)) ??
       claudeTabs[claudeTabs.length - 1];
     if (!tab) {
       openClaude();
@@ -563,6 +611,11 @@ export default function App() {
       groupOf(tab) === "main"
         ? { label: "Sağ panele taşı", onClick: () => moveTab(tab.id, "right") }
         : { label: "Sol panele taşı", onClick: () => moveTab(tab.id, "main") },
+      ...(groupOf(tab) === "low"
+        ? ([{ label: "Üst yarıya taşı", onClick: () => moveTab(tab.id, "right") }] as MenuItem[])
+        : groupOf(tab) === "right" && (hasLow || strip.length > 1)
+          ? ([{ label: "Alt yarıya taşı", onClick: () => moveTab(tab.id, "low") }] as MenuItem[])
+          : []),
       ...(tab.kind === "file" ? ([{ label: "Farklı kaydet…", onClick: () => saveAs(tab) }] as MenuItem[]) : []),
       "separator",
       ...(path
@@ -599,22 +652,21 @@ export default function App() {
       });
       if (!ok) return;
     }
-    if (tab.kind === "file") findModel(tab.path)?.dispose();
-    if (tab.kind === "chat") dropChat(tab.id);
-    // Read again: other tabs may have changed while the question was open
+    // Read again: other tabs may have closed or moved while the question was open
     const tabs = tabsRef.current;
-    const g = groupOf(tab);
+    const now = tabs.find((t) => t.id === id);
+    if (!now) return;
+    if (tab.kind === "file") findModel(tab.path)?.dispose();
+    const g = groupOf(now);
     const inGroup = tabs.filter((t) => groupOf(t) === g);
     const idx = inGroup.findIndex((t) => t.id === id);
     const rest = tabs.filter((t) => t.id !== id);
     const restInGroup = rest.filter((t) => groupOf(t) === g);
     setTabs(rest);
     // The neighbour takes over, like closing a tab in VS Code
-    if ((g === "right" ? activeRight : activeMain) === id) {
-      const next = restInGroup[Math.min(idx, restInGroup.length - 1)]?.id ?? null;
-      (g === "right" ? setActiveRight : setActiveMain)(next);
-      if (!next && g === "right") setFocusedGroup("main");
-    }
+    const next = restInGroup[Math.min(idx, restInGroup.length - 1)]?.id ?? null;
+    setActive((a) => (a[g] === id ? { ...a, [g]: next } : a));
+    setFocusedGroup((f) => focusAfter(f, rest));
   };
 
   // A terminal can outlive the render that opened it, so its exit always closes through the latest one
@@ -636,9 +688,10 @@ export default function App() {
       return;
     }
     findModel(tab.path)?.dispose();
-    const saved: FileTab = { kind: "file", id: saveTo, path: saveTo, content: tab.content, saved: tab.content, group: tab.group };
+    const group = groupOf(tabsRef.current.find((t) => t.id === tab.id) ?? tab);
+    const saved: FileTab = { kind: "file", id: saveTo, path: saveTo, content: tab.content, saved: tab.content, group };
     setTabs((ts) => [...ts.filter((t) => t.id !== saveTo).map((t) => (t.id === tab.id ? saved : t))]);
-    setActiveId(saveTo, groupOf(tab));
+    setActiveId(saveTo, group);
     refreshGit();
   };
 
@@ -682,7 +735,7 @@ export default function App() {
 
   // ⌘S while Claude has the focus saves the file beside it
   const save = async () => {
-    const main = tabs.find((t) => t.id === activeMain);
+    const main = tabs.find((t) => t.id === active.main);
     const file = activeFile ?? (main?.kind === "file" ? main : null);
     if (file) await (file.untitled ? saveAs(file) : saveFile(file));
   };
@@ -751,7 +804,7 @@ export default function App() {
   const actions: Record<string, () => void> = {
     settings: () => setSettingsOpen(true),
     open_folder: openFolder,
-    new_file: newFile,
+    new_file: () => newFile(),
     save_as: () => activeFile && saveAs(activeFile),
     new_window: () => invoke("open_window"),
     quick_open: () => root && setQuickOpen(""),
@@ -768,7 +821,7 @@ export default function App() {
     view_git: () => root && showView("git"),
     view_claude: () => root && showView("claude"),
     new_claude: () => openClaude(),
-    new_chat: openChat,
+    new_chat: () => openChat(),
     toggle_sidebar: () => setSidebarOpen((s) => !s),
     toggle_terminal: togglePanel,
     new_terminal: () => newTerminal(),
@@ -827,11 +880,11 @@ export default function App() {
 
   const commands: Command[] = [
     { id: "new_claude", label: "Claude: Yeni oturum", shortcut: "⌘L", run: () => runAction("new_claude") },
-    { id: "new_chat", label: "OpenRouter: Yeni sohbet", shortcut: "⌘⇧L", run: openChat },
+    { id: "new_chat", label: "OpenRouter: Yeni sohbet", shortcut: "⌘⇧L", run: () => openChat() },
     { id: "view_claude", label: "Claude: Oturumları göster", shortcut: "⌘⇧C", run: () => runAction("view_claude") },
     { id: "quick_open", label: "Dosyaya git", shortcut: "⌘P", run: () => setTimeout(() => setQuickOpen(""), 0) },
     { id: "goto_line", label: "Satıra git", shortcut: "⌘G", run: () => setTimeout(() => setQuickOpen(":"), 0) },
-    { id: "new_file", label: "Dosya: Yeni dosya", shortcut: "⌘N", run: newFile },
+    { id: "new_file", label: "Dosya: Yeni dosya", shortcut: "⌘N", run: () => newFile() },
     { id: "save", label: "Dosya: Kaydet", shortcut: "⌘S", run: () => runAction("save") },
     { id: "format", label: "Dosyayı biçimlendir (Prettier)", shortcut: "⌥⇧F", run: () => runAction("format") },
     { id: "save_as", label: "Dosya: Farklı kaydet", shortcut: "⌘⇧S", run: () => runAction("save_as") },
@@ -888,9 +941,10 @@ export default function App() {
     gitKey: `${gitStatus?.branch}|${gitStatus?.ahead}|${gitStatus?.changes.map((c) => c.rel + c.status).join(",")}`,
     onCursor: (l: number, c: number) => setCursor([l, c]),
     onDragTab: dragTab,
-    onNewFile: newFile,
+    // The + of a tab strip opens another of what is showing there, in the same strip
+    onNew: (kind: Tab["kind"], group: TabGroup) =>
+      kind === "terminal" ? openClaude(undefined, group) : kind === "chat" ? openChat(group) : newFile(group),
     onTerminalExit: (id: string) => closeTabRef.current(id),
-    onNewClaude: () => openClaude(),
     reveal,
     renderHistory: () => (root ? <GitHistory root={root} upstream={gitStatus?.upstream} refreshKey={gitStatus?.refsKey} onOpenDiff={openDiff} /> : null),
     onOpenAsText: (path: string) => openFile(path, false, true),
@@ -899,7 +953,7 @@ export default function App() {
         <ChatView
           id={id}
           root={root}
-          activeFile={tabs.find((t): t is FileTab => t.kind === "file" && t.id === activeMain && !t.untitled)?.path ?? null}
+          activeFile={tabs.find((t): t is FileTab => t.kind === "file" && t.id === active.main && !t.untitled)?.path ?? null}
           onOpenFile={(p) => openFile(p)}
         />
       ) : null,
@@ -960,19 +1014,29 @@ export default function App() {
     setRightW((w) => clamp(Math.min(w, max) - d, MIN_RIGHT, max));
   };
   const rightStyle = { width: rightW, minWidth: MIN_RIGHT, maxWidth: `max(${MIN_RIGHT}px, calc(100% - ${MIN_LEFT}px))` };
+  const rightArea = (group: TabGroup) => (
+    <EditorArea
+      group={group}
+      tabs={tabs.filter((t) => groupOf(t) === group)}
+      activeId={active[group]}
+      current={focusedGroup === group}
+      focused={focusedGroup === group}
+      onFocus={() => setFocusedGroup(group)}
+      onSelect={(id) => setActiveId(id, group)}
+      {...editorHandlers}
+    />
+  );
   const rightColumn = showRight ? (
     <>
       <Resizer dir="x" onDrag={resizeRight} />
-      <div className="right-group" style={rightStyle}>
-        <EditorArea
-          group="right"
-          tabs={tabs.filter((t) => groupOf(t) === "right")}
-          activeId={activeRight}
-          focused={focusedGroup === "right"}
-          onFocus={() => setFocusedGroup("right")}
-          onSelect={(id) => setActiveId(id, "right")}
-          {...editorHandlers}
-        />
+      <div className="right-group" ref={columnRef} style={rightStyle}>
+        <div className="right-half" style={{ flexGrow: hasLow ? 1 - lowShare : 1 }}>{rightArea("right")}</div>
+        {hasLow && (
+          <>
+            <Resizer dir="y" onDrag={(d) => setLowShare((s) => clamp(s - d / (columnRef.current?.clientHeight || 1), 0.2, 0.8))} />
+            <div className="right-half right-low" style={{ flexGrow: lowShare }}>{rightArea("low")}</div>
+          </>
+        )}
       </div>
     </>
   ) : null;
@@ -1018,7 +1082,7 @@ export default function App() {
               }}
             />
           }
-          onChat={openChat}
+          onChat={() => openChat()}
           onView={(v) => {
             if (v === view && sidebarOpen) setSidebarOpen(false);
             else showView(v);
@@ -1066,7 +1130,7 @@ export default function App() {
                   root={root}
                   visible={view === "claude"}
                   openSessionIds={openSessionIds}
-                  onResume={openClaude}
+                  onResume={(s) => openClaude(s)}
                   onNew={() => openClaude()}
                 />
               </div>
@@ -1083,7 +1147,8 @@ export default function App() {
             <EditorArea
               group="main"
               tabs={tabs.filter((t) => groupOf(t) === "main")}
-              activeId={activeMain}
+              activeId={active.main}
+              current={focusedGroup === "main"}
               focused={focusedGroup === "main" && showRight}
               onFocus={() => setFocusedGroup("main")}
               onSelect={(id) => setActiveId(id, "main")}

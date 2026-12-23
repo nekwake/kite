@@ -1,7 +1,10 @@
 import { basename } from "./api";
 
-/** "main" is the left editor group; "right" exists while it holds tabs */
-export type TabGroup = "main" | "right";
+/**
+ * "main" is the left editor group. The right column is "right", with "low" as its bottom half
+ * when it is split; each exists while it holds tabs, and "low" never without "right".
+ */
+export type TabGroup = "main" | "right" | "low";
 
 export type FileTab = {
   kind: "file";

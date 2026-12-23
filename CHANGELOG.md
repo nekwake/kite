@@ -19,10 +19,17 @@ Her sürüm için kısa notlar.
 - "Sağdakileri kapat" ve "Diğerlerini kapat" artık öbür sütundaki Claude oturumlarını kapatmaz
 - Odak Claude'dayken de otomatik kayıt ve ⌘S çalışır
 - Hakkında sayfası yenilendi; düğme sonuçları içeriği kaydırmaz
-- Soldaki ağaçtan dosya sürüklenebilir: sekme çubuğuna ya da editöre bırakınca açılır, klasöre bırakınca oraya taşınır; üzerinde beklenen klasör açılır
+- Soldaki ağaçtan dosya sürüklenebilir: sekme çubuğuna ya da editöre bırakınca açılır, klasöre bırakınca oraya taşınır; üzerinde beklenen klasör açılır, taşımadan önce sorulur (kapatılabilir)
+- Sağ sütun üstlü altlı ikiye bölünebilir: açık sütunun alt kısmına bırakılan sekme ya da dosya alt yarıda açılır, aradaki çizgi sürüklenir
+- Sekme çubuğundaki + aynı çubukta açar: sohbetin yanında yeni sohbet, Claude'un yanında yeni oturum, dosyanın yanında yeni dosya
 - "Bitişik karakterler" ayarı (=> ve !=) çalışır: JetBrains Mono artık Kite ile gelir
 - Okunmamış bildirim sayısı alt çubukta kesilmez
 - Dosya ikonları yeniden çizildi, hepsi aynı boyda
+- OpenRouter sohbeti projene bakmadan önce sorar; proje klasörünün dışını ve .env gibi şifre dosyalarını hiç okuyamaz, projenin yolu artık gönderilmez
+- OpenRouter anahtarı Kite açıkken bir kez okunur; macOS her sohbet açılışında parola sormaz
+- Sohbette model seçici yazma kutusunun içinde, üstteki satır kalktı; kutu yazdıkça büyür
+- Ücretsiz modellerde kapatılabilen bir veri uyarısı görünür; yanıtın altında hangi modelin yanıtladığı yazar
+- Sohbette modellerin bağlam boyu 1000k yerine 1M, 1.05M diye yazar
 - Yeni ayarlar: yazı tipi, satır numaraları, imleç, kabuk seçimi, satır aralığı, geriye kaydırma, seçince kopyala; Claude için yer, yazı boyutu, model ve başlangıç modu
 - Claude bildirimleri elle ayar yapmadan çalışır; Option tuşu terminalde @, # ve { gibi karakterleri yazar (eski davranış ayarlarda)
 - Gri yazılar ve ikonlar daha okunaklı; alt çubuk bir punto büyük

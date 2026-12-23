@@ -133,6 +133,12 @@ function tabAim({ zoneAt, onStrip }: TabTargets, cornerPastStrip: boolean) {
       clear();
       return null;
     }
+    show(zone, x, y);
+    return zone.drop;
+  };
+
+  /** Draws the outline around a target */
+  const show = (zone: Pick<TabZone, "key" | "rect">, x: number, y: number) => {
     if (!outline) {
       outline = document.createElement("div");
       outline.className = "drop-preview";
@@ -146,10 +152,9 @@ function tabAim({ zoneAt, onStrip }: TabTargets, cornerPastStrip: boolean) {
       place(outline, zone.rect);
       outline.classList.add("on");
     }
-    return zone.drop;
   };
 
-  return { move, clear };
+  return { move, show, clear };
 }
 
 export function startTabDrag(e: React.PointerEvent, label: string, targets: TabTargets) {
@@ -177,24 +182,15 @@ const SCROLL_EDGE = 26;
 
 /** Drags a tree entry: onto a terminal or chat, into the tabs, or into another folder */
 export function startPathDrag(e: React.PointerEvent, path: string, label: string, on: PathDrag) {
-  const aim = on.tabs && tabAim(on.tabs, false);
+  const aim = tabAim(on.tabs ?? { zoneAt: () => null, onStrip: () => {} }, false);
   const tree = e.currentTarget.closest<HTMLElement>(".tree");
-  let hovered: Element | null = null;
   let drop: (() => void) | null = null;
   let timer: ReturnType<typeof setInterval> | undefined;
-
-  const hover = (t: Element | null) => {
-    if (t === hovered) return;
-    hovered?.classList.remove("drop-hover");
-    t?.classList.add("drop-hover");
-    hovered = t;
-  };
 
   const aimAt = (x: number, y: number) => {
     const el = document.elementFromPoint(x, y);
     const target = el?.closest(`[${DROP_ATTR}]`) ?? null;
     const dir = el?.closest(`[${DIR_ATTR}]`)?.getAttribute(DIR_ATTR) ?? null;
-    hover(target);
     const canMove = on.overDir(dir);
 
     // Long trees scroll while the pointer rests near their top or bottom
@@ -210,21 +206,23 @@ export function startPathDrag(e: React.PointerEvent, path: string, label: string
       }, 16);
     }
 
-    if (target || dir !== null) aim?.clear();
+    if (target) {
+      const { left, top, width, height } = target.getBoundingClientRect();
+      aim.show({ key: `${left},${top},${width},${height}`, rect: { left, top, width, height } }, x, y);
+    } else if (dir !== null || !on.tabs) aim.clear();
     drop = target
       ? () => target.dispatchEvent(new CustomEvent(DROP_EVENT, { detail: [path] }))
       : dir !== null
         ? canMove ? () => on.moveTo(dir) : null
-        : (aim?.move(x, y) ?? null);
+        : on.tabs ? aim.move(x, y) : null;
   };
 
   trackDrag(e, label, "dragging-paths", {
     move: (ev) => aimAt(ev.clientX, ev.clientY),
     end: () => {
       clearInterval(timer);
-      hover(null);
       on.overDir(null);
-      aim?.clear();
+      aim.clear();
     },
     drop: () => drop?.(),
   });
